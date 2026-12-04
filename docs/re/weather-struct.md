@@ -1,0 +1,79 @@
+# MSFS 2020 runtime weather struct (static RE)
+
+Build: `FlightSimulator.exe` 1.39.12.0 (MS Store). Offsets are build-specific;
+the **method** below is build-independent.
+
+## Runtime ambient-weather struct
+
+Recovered from the weather debug-draw function (rva 0x1217740), which loads each
+field right before its format string. Base pointer = `rsi` in that function.
+
+| Offset | Type | Field |
+|--------|------|-------|
+| +0x9c4 | f32 | Pressure (Pa) |
+| +0x9c8 | f32 | Wind speed (m/s) |
+| +0x9cc | f32 | Temperature (K) |
+| +0x9d0 | f32 | Humidity |
+| +0x9d4 | f32 | wind component (X?) |
+| +0x9d8 | f32 | wind component (Y?) |
+| +0x9dc | f32 | Air density (kg/m³) |
+| +0x9e0 | f32 | Dewpoint (K) |
+| +0x9f8 | f32 | Visibility (m) |
+| +0x9fc | f32 | MSL pressure (Pa) |
+| +0xa00 | f32 | Ground/mean altitude (m) |
+| +0xa04 | f32 | MSL temperature (K) |
+| +0xa08 | f32 | Ground pressure (Pa) |
+| +0xa0c | f32 | Ground temperature (K) |
+| +0xa10 | f32 | (ground temp aux) |
+| +0xa14 | f32 | Ground wind speed (m/s) |
+| +0xa18 | f32 | Snow cover (m) |
+| +0xa1c | f32 | Precipitation (mm/s) |
+| +0xa70 | f64 | position[0] |
+| +0xa78 | f64 | position[1] |
+| +0xa80 | f64 | position[2] |
+
+Confirmed against live values: +0x9c4 ≈ 30088 Pa (= 300.88 hPa), +0x9cc ≈ 228.7 K
+(= −44.4 °C) — both match the SimConnect ground truth from the probe runs.
+
+Each struct carries its own position, so an **array of these structs is the
+spatial grid**. Open: locate the array/pointer that holds them (the sampler that
+fills one per lat/lon), and whether the preset-side 0x200-strided fields are the
+gridded source.
+
+## Weather preset schema (reflection / DataDictionary)
+
+MSFS registers types in a reflection system ("DataDictionary"); RTTI is stripped
+but field names are present and bound to offsets via per-field getter/setter
+accessor thunks.
+
+- **WeatherPresetData**: sPresetName, bIsValid, bIsRemovable, tCloudLayers,
+  tWindLayers, oSettings, oConfig
+- **WeatherPresetSettingData**: dvPrecipitation, dvMSLPressure,
+  dvMSLGLTemperature, dvPollution, dvSnowCover, dvHumidityMultiplier,
+  dvThunderstormRatio, bIsAltitudeAMGL
+- **CloudLayerData**: dvDensityMultiplier (+0x000), dvCoverageRatio (+0x200),
+  dvCloudScatteringRatio (+0x400), dvAltitudeBot (+0x600), dvAltitudeTop
+- **WindLayerData**: dvAltitude, dvAngleRad, dvSpeed
+- Node/value types: DataValue, TreeDataValue, RangeDataValue, TableDataValue,
+  DataDictionaryEntry (uid, unit) — these are the live 64-byte "boxed node"
+  objects the probe found; the node's +0x20 pointer is its DataDictionaryEntry.
+
+`dv` = double (f64), `f` = float, `t` = table/array, `o` = object, `b` = bool.
+The 0x200 stride between CloudLayerData scalar fields suggests each field is a
+512-byte block (array of up to 64 f64), i.e. the preset stores gridded/multi
+values, not scalars.
+
+## Method (repeatable across builds)
+
+1. `wx-loader dump` — dump the decrypted exe from a running sim (Store exe is
+   encrypted on disk); section headers fixed so file offset == RVA.
+2. Find a string's RVA; scan `.text` for RIP-relative `lea` (48/4c 8d /r,
+   mod=00 rm=101) whose target == that RVA → the referencing function.
+3. Reflection field offset: in a type's registration function each field does
+   `lea rdx,<name>` then `lea rdx,<getter thunk>`; disassemble the thunk
+   (`lea rax,[rcx+OFF]; ret`) to read the offset.
+4. Runtime struct offsets: disassemble a debug-draw function; each field is
+   loaded (`movss/movsd [base+OFF]`) just before its format string.
+
+Tools: `wx-loader dump`, Python + `pefile` + `capstone`. Ghidra 12 is available
+for heavier work but not needed for the above.
