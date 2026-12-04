@@ -116,6 +116,9 @@ pub fn detect_grid(t: &Template, region_base: usize, bytes: &[u8]) -> Option<Gri
     for &s in &aligned {
         for f in &t.fields {
             if let Some(v) = read_at(bytes, s + f.rel, f.is_f64) {
+                if !plausible(f.var, &f.label, v) {
+                    continue;
+                }
                 match f.var {
                     11 => widen(&mut lat, v),
                     12 => widen(&mut lon, v),
