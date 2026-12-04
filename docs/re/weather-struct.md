@@ -77,3 +77,28 @@ values, not scalars.
 
 Tools: `wx-loader dump`, Python + `pefile` + `capstone`. Ghidra 12 is available
 for heavier work but not needed for the above.
+
+## Architecture (from symbol strings + sampler disasm)
+
+Weather is a **tiled spatial grid** sampled by interpolation — not a flat array
+we index directly, and not purely on-demand:
+
+- Types/files: `WeatherGrid`, `WeatherGrid_G.cpp`, `WeatherTileGrid`, tiles
+  (`GetWeatherTileDistance`, `GetCloudTileDistance`, `UpdateWeatherGridDistance`,
+  `/weather/tiles/CurrentCloudLastUpdate`). Managers: `CWeatherEffectsManager_G`,
+  `WeatherStatsNetUpdater_G`. Events: `WEATHERMAP_UPDATED`, `WEATHERLOCATION_UPDATED`.
+- **Sampler** (~rva 0x144e0e8), logs `WeatherRequestInterpolatedObservation:RequestID=%d, lat=%f, ...`.
+  Input struct at `rdi`: `lat` @+0x00, `lon` @+0x08, `alt` @+0x18 (all f64).
+  It scales lat/lon by constants and `cvtsd2si` → integer **grid tile indices**,
+  then looks up the WeatherGrid and interpolates into a weather struct (the one
+  mapped above). SimConnect exposes a legacy wrapper
+  `SimConnect_WeatherRequestInterpolatedObservation`.
+
+**Implication for wxapi:** the cleanest way to get "weather at every point we
+provide" is to drive this sampler (or read the WeatherGrid tiles) at our grid
+points. Two routes:
+1. **Call the sampler** at chosen lat/lon/alt on the game thread, read the filled
+   struct via the offsets above. Needs the sampler's calling convention + the
+   manager instance.
+2. **Read the WeatherGrid tiles** directly once their struct is mapped (next RE
+   target: `WeatherGrid`/`WeatherTileGrid` layout and the tile array base).
