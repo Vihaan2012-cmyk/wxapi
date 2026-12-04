@@ -214,7 +214,7 @@ Tools: **IDA, Ghidra, x64dbg, ReClass.NET, Diaphora/BinDiff, `dxc`**. No Cheat E
    - SimConnect `AMBIENT *` variable table → handlers → the **L3 point sampler**.
    - Built-in GPU tracer (below) → caller addresses → L2 builder → L3 grid.
    - Optional: live-weather payload decoder (L4).
-3. **Dynamic:** x64dbg hardware write breakpoints on the grid show its writers, threads and locks (decides §5). ReClass.NET maps structs live while weather is changed in the sim; exported to Rust `#[repr(C)]` mirrors (game-side C++ strings/vectors get wrapper types).
+3. **Dynamic:** x64dbg is driven **headless** (`headless.exe`, commands over stdin) by scripts in `tools/dbg/`, so attach, breakpoint and log sessions are repeatable and their output lands in files. x64dbg hardware write breakpoints on the grid show its writers, threads and locks (decides §5). ReClass.NET maps structs live while weather is changed in the sim; exported to Rust `#[repr(C)]` mirrors (game-side C++ strings/vectors get wrapper types).
 4. **Cross-version:** reverse 2020 first, then port names and types to 2024, and between sim updates, with Diaphora/BinDiff.
 
 ### Built-in GPU tracer (dev mode, in `wx-core`)
@@ -265,7 +265,7 @@ Heuristics: weather map = 2D texture, updated on weather change or as it scrolls
 - **M0, spike:** verify on both Store builds:
   - `exe.xml` launch path and timing (2024 path `Microsoft.Limitless_8wekyb3d8bbwe\LocalCache\exe.xml`);
   - injection into the packaged process (and whether any ACL step is needed);
-  - x64dbg attach;
+  - headless x64dbg attach/detach to each sim without crashing it;
   - a writable log location;
   - whether in-sim JS gauges can open a localhost WebSocket.
 - **M1, foundation:** workspace, loader, stub, `wx-mem`, `wx-schema`, `wx-crs`, `wx-api`, fields and history on the synthetic adapter, Python client.
