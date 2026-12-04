@@ -1,0 +1,191 @@
+#![cfg(windows)]
+
+mod exexml;
+mod inject;
+mod proc;
+
+use std::path::{Path, PathBuf};
+
+const SIM_EXES: &[&str] = &["FlightSimulator.exe", "FlightSimulator2024.exe"];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => auto(),
+        Some("install") => cmd_install(),
+        Some("uninstall") => cmd_uninstall(),
+        Some("status") => cmd_status(),
+        Some("list") => cmd_list(),
+        Some("inject") => cmd_inject(&args[1..]),
+        Some(other) => {
+            eprintln!("unknown command: {other}");
+            print_usage();
+            std::process::exit(2);
+        }
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "wx-loader\n\
+         (no args)            auto: inject into parent sim (used by exe.xml)\n\
+         install              add the wxapi entry to both sims' exe.xml\n\
+         uninstall            remove the wxapi entry from both sims' exe.xml\n\
+         status               show exe.xml paths and whether wxapi is installed\n\
+         list                 list running sim processes\n\
+         inject --pid N       inject the stub into PID N\n\
+         inject --name X.exe  inject the stub into every process named X.exe"
+    );
+}
+
+fn auto() {
+    let pid = std::process::id();
+    let parent = proc::parent_of(pid);
+    let parent_name = parent.and_then(proc::name_of).unwrap_or_default();
+    log(&format!(
+        "auto start: loader pid={pid} parent={parent:?} parent_name={parent_name}"
+    ));
+
+    let Some(ppid) = parent else {
+        log("no parent process found; exiting");
+        return;
+    };
+    if !SIM_EXES.iter().any(|e| e.eq_ignore_ascii_case(&parent_name)) {
+        log(&format!("parent {parent_name} is not a sim; exiting"));
+        return;
+    }
+    match inject::inject(ppid, &stub_path()) {
+        Ok(code) => log(&format!("injected into {parent_name} ({ppid}); module=0x{code:x}")),
+        Err(e) => log(&format!("injection into {parent_name} ({ppid}) failed: {e}")),
+    }
+}
+
+fn cmd_install() {
+    let exe = loader_exe();
+    for sim in exexml::SIMS {
+        let Some(path) = exexml::exe_xml_path(sim.package) else {
+            println!("{}: LOCALAPPDATA unset", sim.label);
+            continue;
+        };
+        match exexml::install(&path, &exe) {
+            Ok(status) => println!("{}: {status} ({})", sim.label, path.display()),
+            Err(e) => println!("{}: ERROR {e}", sim.label),
+        }
+    }
+}
+
+fn cmd_uninstall() {
+    for sim in exexml::SIMS {
+        let Some(path) = exexml::exe_xml_path(sim.package) else {
+            continue;
+        };
+        match exexml::uninstall(&path) {
+            Ok(status) => println!("{}: {status}", sim.label),
+            Err(e) => println!("{}: ERROR {e}", sim.label),
+        }
+    }
+}
+
+fn cmd_status() {
+    println!("loader: {}", loader_exe().display());
+    println!("stub:   {}", stub_path().display());
+    for sim in exexml::SIMS {
+        match exexml::exe_xml_path(sim.package) {
+            Some(path) if path.exists() => {
+                let installed = std::fs::read_to_string(&path)
+                    .map(|t| t.contains("<Name>wxapi</Name>"))
+                    .unwrap_or(false);
+                println!(
+                    "{}: {} [{}]",
+                    sim.label,
+                    path.display(),
+                    if installed { "installed" } else { "not installed" }
+                );
+            }
+            Some(path) => println!("{}: {} [missing]", sim.label, path.display()),
+            None => println!("{}: LOCALAPPDATA unset", sim.label),
+        }
+    }
+}
+
+fn cmd_list() {
+    let mut found = false;
+    for p in proc::list() {
+        if SIM_EXES.iter().any(|e| e.eq_ignore_ascii_case(&p.name)) {
+            println!("{:>8}  {}", p.pid, p.name);
+            found = true;
+        }
+    }
+    if !found {
+        println!("no sim processes running");
+    }
+}
+
+fn cmd_inject(args: &[String]) {
+    let pids = match args {
+        [flag, pid] if flag == "--pid" => match pid.parse::<u32>() {
+            Ok(n) => vec![n],
+            Err(_) => {
+                eprintln!("invalid pid: {pid}");
+                std::process::exit(2);
+            }
+        },
+        [flag, name] if flag == "--name" => {
+            let v = proc::find_by_name(name);
+            if v.is_empty() {
+                eprintln!("no process named {name}");
+                std::process::exit(1);
+            }
+            v
+        }
+        _ => {
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    let stub = stub_path();
+    for pid in pids {
+        match inject::inject(pid, &stub) {
+            Ok(code) => println!("injected into {pid}; module=0x{code:x}"),
+            Err(e) => println!("inject {pid} failed: {e}"),
+        }
+    }
+}
+
+fn loader_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wx-loader.exe"))
+}
+
+fn stub_path() -> PathBuf {
+    let dir = loader_exe()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    dir.join("wx_stub.dll")
+}
+
+fn log(msg: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{ts}] {msg}\n");
+    print!("{line}");
+    for path in log_paths() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn log_paths() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        v.push(Path::new(&local).join("wxapi").join("logs").join("loader.log"));
+    }
+    v
+}
