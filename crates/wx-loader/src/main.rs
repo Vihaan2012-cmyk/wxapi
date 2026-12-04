@@ -46,18 +46,31 @@ fn auto() {
         "auto start: loader pid={pid} parent={parent:?} parent_name={parent_name}"
     ));
 
-    let Some(ppid) = parent else {
-        log("no parent process found; exiting");
-        return;
+    let parent_is_sim =
+        SIM_EXES.iter().any(|e| e.eq_ignore_ascii_case(&parent_name));
+    let (target_pid, target_name) = if parent_is_sim {
+        (parent.unwrap(), parent_name)
+    } else {
+        log(&format!("parent {parent_name} is not a sim; scanning for a sim process"));
+        match find_sim() {
+            Some((pid, name)) => (pid, name),
+            None => {
+                log("no sim process found; exiting");
+                return;
+            }
+        }
     };
-    if !SIM_EXES.iter().any(|e| e.eq_ignore_ascii_case(&parent_name)) {
-        log(&format!("parent {parent_name} is not a sim; exiting"));
-        return;
+    match inject::inject(target_pid, &stub_path()) {
+        Ok(code) => log(&format!("injected into {target_name} ({target_pid}); module=0x{code:x}")),
+        Err(e) => log(&format!("injection into {target_name} ({target_pid}) failed: {e}")),
     }
-    match inject::inject(ppid, &stub_path()) {
-        Ok(code) => log(&format!("injected into {parent_name} ({ppid}); module=0x{code:x}")),
-        Err(e) => log(&format!("injection into {parent_name} ({ppid}) failed: {e}")),
-    }
+}
+
+fn find_sim() -> Option<(u32, String)> {
+    proc::list()
+        .into_iter()
+        .find(|p| SIM_EXES.iter().any(|e| e.eq_ignore_ascii_case(&p.name)))
+        .map(|p| (p.pid, p.name))
 }
 
 fn cmd_install() {
