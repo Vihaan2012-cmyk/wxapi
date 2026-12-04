@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Never commit sim binaries, memory dumps or RE databases (EULA / copyright)
+dumps/
+*.dmp
+*.exe.dump
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.gpr
+*.rep/
+*.sqlite
+
+# Local config, tokens, logs
+*.token
+logs/
+.vscode/
