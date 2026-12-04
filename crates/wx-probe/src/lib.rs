@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use scan::{Region, Target};
+use scan::Target;
 use simconnect::Sim;
 use windows_sys::Win32::Foundation::HMODULE;
 
@@ -181,16 +181,14 @@ fn verify(addr_info: &HashMap<usize, (bool, usize, String)>, truth2: &[f64]) -> 
         .map(|t| ((t.var, t.label.as_str()), t.value))
         .collect();
 
-    let regions = scan::committed_regions();
     let mut tracking = HashSet::new();
     for (&addr, (is_f64, var, label)) in addr_info {
-        if !in_region(&regions, addr, if *is_f64 { 8 } else { 4 }) {
-            continue;
-        }
         let Some(&expected) = lookup.get(&(*var, label.as_str())) else {
             continue;
         };
-        let stored = unsafe { read_float(addr, *is_f64) };
+        let Some(stored) = scan::read_value(addr, *is_f64) else {
+            continue;
+        };
         if !stored.is_finite() {
             continue;
         }
@@ -200,20 +198,6 @@ fn verify(addr_info: &HashMap<usize, (bool, usize, String)>, truth2: &[f64]) -> 
         }
     }
     tracking
-}
-
-fn in_region(regions: &[Region], addr: usize, len: usize) -> bool {
-    regions
-        .iter()
-        .any(|r| addr >= r.base && addr + len <= r.base + r.size)
-}
-
-unsafe fn read_float(addr: usize, is_f64: bool) -> f64 {
-    if is_f64 {
-        std::ptr::read_unaligned(addr as *const f64)
-    } else {
-        std::ptr::read_unaligned(addr as *const f32) as f64
-    }
 }
 
 /// Build the numeric targets (value + unit variants) for each SimVar truth value.

@@ -2,12 +2,14 @@
 
 use std::ffi::c_void;
 
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// One numeric value we are hunting for, tied back to the SimVar that produced it.
 #[derive(Clone)]
@@ -94,32 +96,65 @@ pub fn scan(
         f32_hi = f32_hi.max(t.value + band);
     }
 
+    // Copy memory through ReadProcessMemory (self): unmapped/freed pages return
+    // an error instead of faulting, so a live-mutating heap can't crash us.
+    const CHUNK: usize = 256 << 10;
+    let hproc = unsafe { GetCurrentProcess() };
+    let mut buf = vec![0u8; CHUNK];
+
     let mut hits = Vec::new();
     for region in regions {
-        let bytes = unsafe { std::slice::from_raw_parts(region.base as *const u8, region.size) };
-        let mut off = 0usize;
-        while off + 4 <= bytes.len() {
-            let v32 = f32::from_le_bytes([
-                bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3],
-            ]) as f64;
-            if v32.is_finite() && v32 >= f32_lo && v32 <= f32_hi {
-                match_targets(&mut hits, targets, rel_tol, region.base, off, v32, false);
+        let mut pos = 0usize;
+        while pos < region.size {
+            let want = CHUNK.min(region.size - pos);
+            let mut read = 0usize;
+            let ok = unsafe {
+                ReadProcessMemory(
+                    hproc,
+                    (region.base + pos) as *const _,
+                    buf.as_mut_ptr() as *mut _,
+                    want,
+                    &mut read,
+                )
+            };
+            if ok != 0 && read >= 8 {
+                scan_slice(&buf[..read], region.base + pos, targets, rel_tol, f32_lo, f32_hi, &mut hits);
             }
-            if off + 8 <= bytes.len() {
-                let v64 = f64::from_le_bytes([
-                    bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3],
-                    bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7],
-                ]);
-                if v64.is_finite() {
-                    match_targets(&mut hits, targets, rel_tol, region.base, off, v64, true);
-                }
-            }
-            off += 4;
+            pos += want;
         }
         done += region.size;
         progress(done, total);
     }
     hits
+}
+
+fn scan_slice(
+    bytes: &[u8],
+    base: usize,
+    targets: &[Target],
+    rel_tol: f64,
+    f32_lo: f64,
+    f32_hi: f64,
+    hits: &mut Vec<Hit>,
+) {
+    let mut off = 0usize;
+    while off + 4 <= bytes.len() {
+        let v32 = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as f64;
+        if v32.is_finite() && v32 >= f32_lo && v32 <= f32_hi {
+            match_targets(hits, targets, rel_tol, base, off, v32, false);
+        }
+        if off + 8 <= bytes.len() {
+            let v64 = f64::from_le_bytes([
+                bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3],
+                bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7],
+            ]);
+            if v64.is_finite() {
+                match_targets(hits, targets, rel_tol, base, off, v64, true);
+            }
+        }
+        off += 4;
+    }
 }
 
 fn match_targets(
@@ -182,6 +217,30 @@ pub fn cluster(mut hits: Vec<Hit>, window: usize, min_vars: usize) -> Vec<Cluste
     }
     clusters.sort_by(|a, b| b.distinct_vars.cmp(&a.distinct_vars));
     clusters
+}
+
+/// Safely read one float at an address (returns None if unmapped).
+pub fn read_value(addr: usize, is_f64: bool) -> Option<f64> {
+    let len = if is_f64 { 8 } else { 4 };
+    let mut buf = [0u8; 8];
+    let mut read = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const _,
+            buf.as_mut_ptr() as *mut _,
+            len,
+            &mut read,
+        )
+    };
+    if ok == 0 || read < len {
+        return None;
+    }
+    Some(if is_f64 {
+        f64::from_le_bytes(buf)
+    } else {
+        f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as f64
+    })
 }
 
 fn address_range() -> (usize, usize) {
