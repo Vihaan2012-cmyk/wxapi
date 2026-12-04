@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+mod dump;
 mod exexml;
 mod inject;
 mod proc;
@@ -18,6 +19,7 @@ fn main() {
         Some("list") => cmd_list(),
         Some("inject") => cmd_inject(&args[1..]),
         Some("map") => cmd_map(),
+        Some("dump") => cmd_dump(&args[1..]),
         Some(other) => {
             eprintln!("unknown command: {other}");
             print_usage();
@@ -36,8 +38,34 @@ fn print_usage() {
          list                 list running sim processes\n\
          inject --pid N       inject the stub into PID N\n\
          inject --name X.exe  inject the stub into every process named X.exe\n\
-         map                  inject the discovery probe into the running sim"
+         map                  inject the discovery probe into the running sim\n\
+         dump [--out PATH]    dump the running sim's decrypted exe for static RE"
     );
+}
+
+fn cmd_dump(args: &[String]) {
+    let Some((pid, name)) = find_sim() else {
+        eprintln!("no sim process running");
+        std::process::exit(1);
+    };
+    let out = match args {
+        [flag, path] if flag == "--out" => PathBuf::from(path),
+        [] => std::env::current_dir()
+            .unwrap_or_default()
+            .join("dumps")
+            .join(format!("{name}.dmp")),
+        _ => {
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    match dump::dump(pid, &name, &out) {
+        Ok(msg) => println!("{msg}"),
+        Err(e) => {
+            eprintln!("dump failed: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn cmd_map() {

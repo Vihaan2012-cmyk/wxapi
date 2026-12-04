@@ -62,3 +62,32 @@ fn wide_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
 }
+
+/// Base and in-memory size of a named module in `pid`.
+pub fn module_of(pid: u32, name: &str) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut e: MODULEENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+        let mut found = None;
+        if Module32FirstW(snap, &mut e) != 0 {
+            loop {
+                if wide_to_string(&e.szModule).eq_ignore_ascii_case(name) {
+                    found = Some((e.modBaseAddr as usize, e.modBaseSize as usize));
+                    break;
+                }
+                if Module32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
