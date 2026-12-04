@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 mod analyze;
+mod graph;
 mod modules;
 mod report;
 mod scan;
@@ -157,6 +158,36 @@ fn run() {
         ));
     }
     log(&format!("echo={} grids={}", echo_idx.len(), grids.len()));
+
+    // Pointer-follow from engine weather nodes to find the node pool / grid.
+    let mut seeds = Vec::new();
+    for (i, c) in clusters.iter().enumerate() {
+        if echo_idx.contains(&i) {
+            continue;
+        }
+        for m in &c.members {
+            seeds.push(m.addr);
+        }
+        if seeds.len() > 60 {
+            break;
+        }
+    }
+    seeds.sort_unstable();
+    seeds.dedup();
+    let t_g = std::time::Instant::now();
+    let (graph_text, runs) = graph::analyze(&seeds, &truth1);
+    log(&format!(
+        "pointer-follow: {} arrays ({:.1}s)",
+        runs.len(),
+        t_g.elapsed().as_secs_f64()
+    ));
+    analysis.push_str("\n-- pointer-follow (node graph) --\n");
+    analysis.push_str(&graph_text);
+    if let Some(r) = runs.first() {
+        let bytes = (r.count * graph::NODE).min(2 << 20);
+        let p = report_dir().join(format!("grid_{:x}.bin", r.base));
+        let _ = fs::write(&p, scan::read_region(r.base, bytes));
+    }
 
     let stats = format!(
         "modules={}  regions={}  scanned={:.0}MB  raw_clusters={}  tracking_addrs={}",

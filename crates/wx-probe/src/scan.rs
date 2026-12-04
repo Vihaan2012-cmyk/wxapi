@@ -270,6 +270,26 @@ pub fn read_region(base: usize, size: usize) -> Vec<u8> {
     out
 }
 
+/// Safely read a u64 (returns None if unmapped). Also our pointer-readable test.
+pub fn read_u64(addr: usize) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let mut read = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const _,
+            buf.as_mut_ptr() as *mut _,
+            8,
+            &mut read,
+        )
+    };
+    if ok == 0 || read < 8 {
+        None
+    } else {
+        Some(u64::from_le_bytes(buf))
+    }
+}
+
 /// Safely read one float at an address (returns None if unmapped).
 pub fn read_value(addr: usize, is_f64: bool) -> Option<f64> {
     let len = if is_f64 { 8 } else { 4 };
