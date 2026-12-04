@@ -102,3 +102,26 @@ points. Two routes:
    manager instance.
 2. **Read the WeatherGrid tiles** directly once their struct is mapped (next RE
    target: `WeatherGrid`/`WeatherTileGrid` layout and the tile array base).
+
+## Sampler internals (RequestObservation, rva 0x144c093)
+
+Dispatcher for weather observation requests (by-ident and by-lat/lon).
+- Args: `rcx` = weather system, `rdx` = weather object, `r8` = request descriptor
+  (`[r8]` = mode: 0 = lat/lon, 1 = by-ident; `[r8+0x28]` = id), `r9` = ident string.
+- Lat/lon path (0x144c148): gets the grid object via two virtual calls on the
+  weather object — vtable `[+0x120]` (is-live-weather check), then `[+0x148]`
+  returns the **grid object** (`r8`). Reads the input struct and packs indices:
+  - input struct `rdi`: `lat` @+0x00, `lon` @+0x08, `alt` @+0x10 (f64), plus more
+    f64 at +0x18/+0x20/+0x28 and int flags at +0x30/+0x34.
+  - scales each by constants, `cvtsd2si`, `shl 0x10` (Q16 fixed point), writes a
+    packed index request to a local struct, then calls the grid's **virtual
+    interpolation method** (`mov rcx,r8; call <vtable thunk>`).
+- Constants: `0x4f7c670 = π/180` (deg→rad); lat/lon/alt scale factors at
+  0x502f310 / 0x502f320 / 0x518d7b0 (large — fine fixed-point global coords).
+
+**Wall for route 2:** the tile lookup is behind the grid object's **virtual
+interpolation method** and opaque tile storage — mapping it to read tiles
+directly is a deeper (Ghidra-interactive) effort. **Route 1 is now the more
+tractable path:** we have the sampler entry and its input-struct layout; calling
+it (on the game thread, with the weather-system/manager instances) fills the
+mapped ambient struct at any lat/lon/alt we pass.
