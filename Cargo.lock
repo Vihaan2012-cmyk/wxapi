@@ -83,6 +83,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wx-probe"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "wx-stub"
 version = "0.1.0"
 dependencies = [

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/wx-stub",
     "crates/wx-loader",
+    "crates/wx-probe",
 ]
 
 [workspace.package]

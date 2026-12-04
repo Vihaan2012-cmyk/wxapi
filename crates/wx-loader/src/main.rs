@@ -17,6 +17,7 @@ fn main() {
         Some("status") => cmd_status(),
         Some("list") => cmd_list(),
         Some("inject") => cmd_inject(&args[1..]),
+        Some("map") => cmd_map(),
         Some(other) => {
             eprintln!("unknown command: {other}");
             print_usage();
@@ -34,8 +35,28 @@ fn print_usage() {
          status               show exe.xml paths and whether wxapi is installed\n\
          list                 list running sim processes\n\
          inject --pid N       inject the stub into PID N\n\
-         inject --name X.exe  inject the stub into every process named X.exe"
+         inject --name X.exe  inject the stub into every process named X.exe\n\
+         map                  inject the discovery probe into the running sim"
     );
+}
+
+fn cmd_map() {
+    let Some((pid, name)) = find_sim() else {
+        eprintln!("no sim process running");
+        std::process::exit(1);
+    };
+    let probe = loader_exe()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+        .join("wx_probe.dll");
+    match inject::inject(pid, &probe) {
+        Ok(code) => println!("probe injected into {name} ({pid}); module=0x{code:x}"),
+        Err(e) => {
+            eprintln!("probe injection failed: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn auto() {

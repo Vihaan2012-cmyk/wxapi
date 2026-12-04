@@ -1,0 +1,230 @@
+//! wxapi discovery probe: injected into the sim, it uses SimConnect as ground
+//! truth for the ambient weather at the aircraft, hunts those values in memory,
+//! clusters co-located hits into candidate weather cells, and writes a report.
+#![cfg(windows)]
+
+mod modules;
+mod report;
+mod scan;
+mod simconnect;
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use scan::{Region, Target};
+use simconnect::Sim;
+use windows_sys::Win32::Foundation::HMODULE;
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn DllMain(_hinst: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == 1 {
+        std::thread::spawn(|| {
+            let _ = std::panic::catch_unwind(run);
+        });
+    }
+    1
+}
+
+fn run() {
+    log("probe start");
+    let mods = modules::list();
+    log(&format!("modules loaded: {}", mods.len()));
+
+    let mut sim = match Sim::connect(45) {
+        Ok(s) => {
+            log("SimConnect connected");
+            s
+        }
+        Err(e) => {
+            log(&format!("SimConnect failed: {e}; aborting"));
+            return;
+        }
+    };
+
+    let truth1 = match sim.snapshot(8000) {
+        Ok(v) => v,
+        Err(e) => {
+            log(&format!("first snapshot failed: {e}; aborting"));
+            return;
+        }
+    };
+    log(&format!("truth1: {truth1:?}"));
+
+    let targets = build_targets(&truth1);
+    log(&format!("targets: {}", targets.len()));
+
+    let regions = scan::committed_regions();
+    let total: usize = regions.iter().map(|r| r.size).sum();
+    log(&format!(
+        "regions: {} ({:.0} MB)",
+        regions.len(),
+        total as f64 / 1e6
+    ));
+
+    let t0 = std::time::Instant::now();
+    let hits = scan::scan(&regions, &targets, 2e-3);
+    log(&format!(
+        "hits: {} (scan {:.1}s)",
+        hits.len(),
+        t0.elapsed().as_secs_f64()
+    ));
+
+    let clusters = scan::cluster(hits, 256, 3);
+    log(&format!("clusters: {}", clusters.len()));
+
+    // Verification pass: re-read the top clusters' addresses after a delay and
+    // keep those that still match the (possibly drifted) truth.
+    let mut addr_info: HashMap<usize, (bool, usize, String)> = HashMap::new();
+    for c in clusters.iter().take(60) {
+        for m in &c.members {
+            addr_info
+                .entry(m.addr)
+                .or_insert((m.is_f64, m.var, m.label.clone()));
+        }
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(4000));
+    let tracking = match sim.snapshot(8000) {
+        Ok(truth2) => {
+            log(&format!("truth2: {truth2:?}"));
+            verify(&addr_info, &truth2)
+        }
+        Err(e) => {
+            log(&format!("second snapshot failed: {e}; skipping verification"));
+            HashSet::new()
+        }
+    };
+    log(&format!("tracking addresses: {}", tracking.len()));
+
+    let stats = format!(
+        "modules={}  regions={}  scanned={:.0}MB  raw_clusters={}  tracking_addrs={}",
+        mods.len(),
+        regions.len(),
+        total as f64 / 1e6,
+        clusters.len(),
+        tracking.len(),
+    );
+    let text = report::render(&clusters, &mods, &truth1, &tracking, &stats);
+
+    let path = report_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    match fs::write(&path, &text) {
+        Ok(()) => log(&format!("report written: {}", path.display())),
+        Err(e) => log(&format!("report write failed: {e}")),
+    }
+    log("probe done");
+}
+
+/// Re-read each candidate address and keep those matching the fresh truth.
+fn verify(addr_info: &HashMap<usize, (bool, usize, String)>, truth2: &[f64]) -> HashSet<usize> {
+    let targets2 = build_targets(truth2);
+    let lookup: HashMap<(usize, &str), f64> = targets2
+        .iter()
+        .map(|t| ((t.var, t.label.as_str()), t.value))
+        .collect();
+
+    let regions = scan::committed_regions();
+    let mut tracking = HashSet::new();
+    for (&addr, (is_f64, var, label)) in addr_info {
+        if !in_region(&regions, addr, if *is_f64 { 8 } else { 4 }) {
+            continue;
+        }
+        let Some(&expected) = lookup.get(&(*var, label.as_str())) else {
+            continue;
+        };
+        let stored = unsafe { read_float(addr, *is_f64) };
+        if !stored.is_finite() {
+            continue;
+        }
+        let band = (expected.abs() * 2e-3).max(1e-3);
+        if (stored - expected).abs() <= band {
+            tracking.insert(addr);
+        }
+    }
+    tracking
+}
+
+fn in_region(regions: &[Region], addr: usize, len: usize) -> bool {
+    regions
+        .iter()
+        .any(|r| addr >= r.base && addr + len <= r.base + r.size)
+}
+
+unsafe fn read_float(addr: usize, is_f64: bool) -> f64 {
+    if is_f64 {
+        std::ptr::read_unaligned(addr as *const f64)
+    } else {
+        std::ptr::read_unaligned(addr as *const f32) as f64
+    }
+}
+
+/// Build the numeric targets (value + unit variants) for each SimVar truth value.
+fn build_targets(truth: &[f64]) -> Vec<Target> {
+    let mut out = Vec::new();
+    let push = |var: usize, label: &str, value: f64, out: &mut Vec<Target>| {
+        if value.is_finite() && value.abs() >= 1.0 {
+            out.push(Target {
+                var,
+                label: label.to_string(),
+                value,
+            });
+        }
+    };
+    let g = |i: usize| truth.get(i).copied().unwrap_or(f64::NAN);
+
+    for i in 0..3 {
+        push(i, "m/s", g(i), &mut out);
+        push(i, "ft/s", g(i) * 3.280_84, &mut out);
+    }
+    push(3, "knots", g(3), &mut out);
+    push(3, "m/s", g(3) * 0.514_444, &mut out);
+    push(4, "deg", g(4), &mut out);
+    push(4, "rad", g(4) * std::f64::consts::PI / 180.0, &mut out);
+    push(4, "deg180", (g(4) + 180.0) % 360.0, &mut out);
+    push(5, "C", g(5), &mut out);
+    push(5, "K", g(5) + 273.15, &mut out);
+    push(6, "hPa", g(6), &mut out);
+    push(6, "Pa", g(6) * 100.0, &mut out);
+    push(6, "inHg", g(6) * 0.029_529_983, &mut out);
+    push(7, "kg/m3", g(7), &mut out);
+    push(8, "m", g(8), &mut out);
+    push(8, "km", g(8) / 1000.0, &mut out);
+    push(9, "hPa", g(9), &mut out);
+    push(9, "Pa", g(9) * 100.0, &mut out);
+    push(10, "m", g(10), &mut out);
+    push(10, "ft", g(10) * 3.280_84, &mut out);
+    push(11, "deg", g(11), &mut out);
+    push(12, "deg", g(12), &mut out);
+    out
+}
+
+fn report_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("wxapi").join("map").join("report.txt")
+}
+
+fn log(msg: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{ts}] {msg}\n");
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(base).join("wxapi").join("logs");
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("probe.log"))
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
