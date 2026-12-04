@@ -70,7 +70,13 @@ fn run() {
     ));
 
     let t0 = std::time::Instant::now();
-    let hits = scan::scan(&regions, &targets, 2e-3);
+    let mut last_log = 0usize;
+    let hits = scan::scan(&regions, &targets, 2e-3, |done, total| {
+        if done - last_log >= 1_000_000_000 || done == total {
+            last_log = done;
+            log(&format!("  scan {:.0}/{:.0} MB", done as f64 / 1e6, total as f64 / 1e6));
+        }
+    });
     log(&format!(
         "hits: {} (scan {:.1}s)",
         hits.len(),
@@ -125,26 +131,34 @@ fn run() {
     log("probe done");
 }
 
-/// Poll until SimConnect reports a plausible in-flight weather snapshot.
+/// Poll until SimConnect reports a plausible in-flight snapshot twice in a row
+/// (one transient placeholder during loading shouldn't trigger the scan).
 fn wait_for_flight(sim: &mut Sim) -> Option<Vec<f64>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45 * 60);
     let mut waited = 0u64;
+    let mut prev_ok = false;
     while std::time::Instant::now() < deadline {
         if let Ok(v) = sim.snapshot(8000) {
             if plausible(&v) {
-                return Some(v);
+                if prev_ok {
+                    return Some(v);
+                }
+                prev_ok = true;
+            } else {
+                prev_ok = false;
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(5000));
         waited += 5;
         if waited % 30 == 0 {
-            log(&format!("waiting for a valid flight... {waited}s"));
+            log(&format!("waiting for a real flight... {waited}s"));
         }
     }
     None
 }
 
-/// Values that look like a real atmosphere, not menu defaults.
+/// Values that look like a real atmosphere at a real location, not the
+/// null-island placeholder MSFS shows during loading.
 fn plausible(v: &[f64]) -> bool {
     let temp_c = v.get(5).copied().unwrap_or(f64::NAN);
     let pres_hpa = v.get(6).copied().unwrap_or(f64::NAN);
@@ -156,7 +170,7 @@ fn plausible(v: &[f64]) -> bool {
         && pres_hpa < 1100.0
         && lat.abs() <= 90.0
         && lon.abs() <= 180.0
-        && (lat != 0.0 || lon != 0.0)
+        && (lat.abs() > 0.5 || lon.abs() > 0.5)
 }
 
 /// Re-read each candidate address and keep those matching the fresh truth.

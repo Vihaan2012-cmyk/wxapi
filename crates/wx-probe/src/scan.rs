@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOPY,
 };
@@ -55,8 +55,11 @@ pub fn committed_regions() -> Vec<Region> {
                 || base == PAGE_EXECUTE_READ
                 || base == PAGE_EXECUTE_READWRITE
                 || base == PAGE_EXECUTE_WRITECOPY;
-            let readable =
-                mbi.State == MEM_COMMIT && read_ok && (mbi.Protect & PAGE_GUARD) == 0;
+            // Weather lives in private heap; skip mapped asset files and images.
+            let readable = mbi.State == MEM_COMMIT
+                && read_ok
+                && (mbi.Protect & PAGE_GUARD) == 0
+                && mbi.Type == MEM_PRIVATE;
             if readable && region_size > 0 {
                 regions.push(Region {
                     base: mbi.BaseAddress as usize,
@@ -74,7 +77,15 @@ pub fn committed_regions() -> Vec<Region> {
 }
 
 /// Scan every committed region for any target value (f32 and f64), 4-byte aligned.
-pub fn scan(regions: &[Region], targets: &[Target], rel_tol: f64) -> Vec<Hit> {
+/// `progress` is called after each region with (bytes_done, bytes_total).
+pub fn scan(
+    regions: &[Region],
+    targets: &[Target],
+    rel_tol: f64,
+    mut progress: impl FnMut(usize, usize),
+) -> Vec<Hit> {
+    let total: usize = regions.iter().map(|r| r.size).sum();
+    let mut done = 0usize;
     let mut f32_lo = f64::MAX;
     let mut f32_hi = f64::MIN;
     for t in targets {
@@ -105,6 +116,8 @@ pub fn scan(regions: &[Region], targets: &[Target], rel_tol: f64) -> Vec<Hit> {
             }
             off += 4;
         }
+        done += region.size;
+        progress(done, total);
     }
     hits
 }
