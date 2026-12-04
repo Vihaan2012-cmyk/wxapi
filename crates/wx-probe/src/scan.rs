@@ -247,6 +247,29 @@ pub fn cluster(mut hits: Vec<Hit>, window: usize, min_vars: usize) -> Vec<Cluste
     clusters
 }
 
+/// Copy a region's bytes via ReadProcessMemory (unmapped chunks become zeros).
+pub fn read_region(base: usize, size: usize) -> Vec<u8> {
+    let mut out = vec![0u8; size];
+    let hproc = unsafe { GetCurrentProcess() };
+    let chunk = 256usize << 10;
+    let mut pos = 0usize;
+    while pos < size {
+        let want = chunk.min(size - pos);
+        let mut read = 0usize;
+        unsafe {
+            ReadProcessMemory(
+                hproc,
+                (base + pos) as *const _,
+                out.as_mut_ptr().add(pos) as *mut _,
+                want,
+                &mut read,
+            );
+        }
+        pos += want;
+    }
+    out
+}
+
 /// Safely read one float at an address (returns None if unmapped).
 pub fn read_value(addr: usize, is_f64: bool) -> Option<f64> {
     let len = if is_f64 { 8 } else { 4 };

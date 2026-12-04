@@ -11,6 +11,8 @@ pub fn render(
     modules: &[Module],
     truth: &[f64],
     tracking: &HashSet<usize>,
+    echo_idx: &HashSet<usize>,
+    analysis: &str,
     stats: &str,
 ) -> String {
     let mut s = String::new();
@@ -23,13 +25,17 @@ pub fn render(
         s.push_str(&format!("  [{i:2}] {name:<24} = {v:>14.4} {unit}\n"));
     }
 
+    s.push_str("\n=== ANALYSIS ===\n");
+    s.push_str(analysis);
+
     s.push_str(&format!("\nCandidate weather cells: {}\n", clusters.len()));
     s.push_str("(ranked by distinct SimVars co-located within the window)\n\n");
 
     for (ci, c) in clusters.iter().take(40).enumerate() {
         let track_n = c.members.iter().filter(|m| tracking.contains(&m.addr)).count();
+        let tag = if echo_idx.contains(&ci) { "  [SIMCONNECT-ECHO]" } else { "" };
         s.push_str(&format!(
-            "--- cluster #{ci}  base=0x{:x}  {}  distinct_vars={}  members={}  tracking={}\n",
+            "--- cluster #{ci}{tag}  base=0x{:x}  {}  distinct_vars={}  members={}  tracking={}\n",
             c.base,
             describe(modules, c.base),
             c.distinct_vars,

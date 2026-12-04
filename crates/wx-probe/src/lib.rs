@@ -3,6 +3,7 @@
 //! clusters co-located hits into candidate weather cells, and writes a report.
 #![cfg(windows)]
 
+mod analyze;
 mod modules;
 mod report;
 mod scan;
@@ -104,6 +105,59 @@ fn run() {
     };
     log(&format!("tracking addresses: {}", tracking.len()));
 
+    // Classify echo vs engine copies, and hunt for grid arrays near engine cells.
+    let mut echo_idx = HashSet::new();
+    for (i, c) in clusters.iter().enumerate() {
+        if analyze::is_echo(&analyze::template(c)) {
+            echo_idx.insert(i);
+        }
+    }
+    let region_sizes: HashMap<usize, usize> = scan::committed_regions()
+        .into_iter()
+        .map(|r| (r.base, r.size))
+        .collect();
+
+    let mut analysis = format!(
+        "SimConnect-echo clusters (our own query buffer, not engine): {}\n",
+        echo_idx.len()
+    );
+    let mut grids = Vec::new();
+    let mut analyzed = HashSet::new();
+    let mut dumps = 0;
+    for (i, c) in clusters.iter().enumerate() {
+        if c.distinct_vars < 5 {
+            break;
+        }
+        if echo_idx.contains(&i) || !analyzed.insert(c.region_base) {
+            continue;
+        }
+        let Some(&size) = region_sizes.get(&c.region_base) else {
+            continue;
+        };
+        let bytes = scan::read_region(c.region_base, size.min(32 << 20));
+        let t = analyze::template(c);
+        if let Some(g) = analyze::detect_grid(&t, c.region_base, &bytes) {
+            grids.push((i, g));
+        }
+        if dumps < 3 {
+            let start = c.base.saturating_sub(0x200);
+            let p = report_dir().join(format!("dump_{:x}.bin", c.base));
+            let _ = fs::write(&p, scan::read_region(start, 0x4000));
+            dumps += 1;
+        }
+    }
+
+    analysis.push_str(&format!("Grid-array candidates: {}\n", grids.len()));
+    for (i, g) in grids.iter().take(20) {
+        let spatial = (g.lat.1 - g.lat.0).abs() > 1e-4 || (g.lon.1 - g.lon.0).abs() > 1e-4;
+        analysis.push_str(&format!(
+            "  cluster #{i}: base=0x{:x} stride=0x{:x}({}) count={} lat[{:.4},{:.4}] lon[{:.4},{:.4}] temp[{:.2},{:.2}] {}\n",
+            g.base, g.stride, g.stride, g.count, g.lat.0, g.lat.1, g.lon.0, g.lon.1, g.temp.0, g.temp.1,
+            if spatial { "<= SPATIAL GRID" } else { "(uniform - buffer/history?)" },
+        ));
+    }
+    log(&format!("echo={} grids={}", echo_idx.len(), grids.len()));
+
     let stats = format!(
         "modules={}  regions={}  scanned={:.0}MB  raw_clusters={}  tracking_addrs={}",
         mods.len(),
@@ -112,7 +166,9 @@ fn run() {
         clusters.len(),
         tracking.len(),
     );
-    let text = report::render(&clusters, &mods, &truth1, &tracking, &stats);
+    let text = report::render(
+        &clusters, &mods, &truth1, &tracking, &echo_idx, &analysis, &stats,
+    );
 
     let path = report_path();
     if let Some(dir) = path.parent() {
@@ -234,9 +290,13 @@ fn build_targets(truth: &[f64]) -> Vec<Target> {
     out
 }
 
-fn report_path() -> PathBuf {
+fn report_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("wxapi").join("map").join("report.txt")
+    PathBuf::from(base).join("wxapi").join("map")
+}
+
+fn report_path() -> PathBuf {
+    report_dir().join("report.txt")
 }
 
 fn log(msg: &str) {
