@@ -45,12 +45,7 @@ fn cmd_map() {
         eprintln!("no sim process running");
         std::process::exit(1);
     };
-    let probe = loader_exe()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default()
-        .join("wx_probe.dll");
-    match inject::inject(pid, &probe) {
+    match inject::inject(pid, &probe_path()) {
         Ok(code) => println!("probe injected into {name} ({pid}); module=0x{code:x}"),
         Err(e) => {
             eprintln!("probe injection failed: {e}");
@@ -81,9 +76,9 @@ fn auto() {
             }
         }
     };
-    match inject::inject(target_pid, &stub_path()) {
-        Ok(code) => log(&format!("injected into {target_name} ({target_pid}); module=0x{code:x}")),
-        Err(e) => log(&format!("injection into {target_name} ({target_pid}) failed: {e}")),
+    match inject::inject(target_pid, &probe_path()) {
+        Ok(code) => log(&format!("probe injected into {target_name} ({target_pid}); module=0x{code:x}")),
+        Err(e) => log(&format!("probe injection into {target_name} ({target_pid}) failed: {e}")),
     }
 }
 
@@ -191,11 +186,19 @@ fn loader_exe() -> PathBuf {
 }
 
 fn stub_path() -> PathBuf {
-    let dir = loader_exe()
+    sibling("wx_stub.dll")
+}
+
+fn probe_path() -> PathBuf {
+    sibling("wx_probe.dll")
+}
+
+fn sibling(name: &str) -> PathBuf {
+    loader_exe()
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_default();
-    dir.join("wx_stub.dll")
+        .unwrap_or_default()
+        .join(name)
 }
 
 fn log(msg: &str) {

@@ -35,7 +35,8 @@ fn run() {
     let mods = modules::list();
     log(&format!("modules loaded: {}", mods.len()));
 
-    let mut sim = match Sim::connect(45) {
+    // Patient: exe.xml injects us during startup, long before SimConnect is up.
+    let mut sim = match Sim::connect(600) {
         Ok(s) => {
             log("SimConnect connected");
             s
@@ -46,14 +47,16 @@ fn run() {
         }
     };
 
-    let truth1 = match sim.snapshot(8000) {
-        Ok(v) => v,
-        Err(e) => {
-            log(&format!("first snapshot failed: {e}; aborting"));
+    // Self-trigger: wait until the user is actually in a flight with real
+    // weather streamed in (the weather engine doesn't run at the menu).
+    let truth1 = match wait_for_flight(&mut sim) {
+        Some(v) => v,
+        None => {
+            log("gave up waiting for a valid flight; aborting");
             return;
         }
     };
-    log(&format!("truth1: {truth1:?}"));
+    log(&format!("flight detected; truth1: {truth1:?}"));
 
     let targets = build_targets(&truth1);
     log(&format!("targets: {}", targets.len()));
@@ -120,6 +123,40 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
     log("probe done");
+}
+
+/// Poll until SimConnect reports a plausible in-flight weather snapshot.
+fn wait_for_flight(sim: &mut Sim) -> Option<Vec<f64>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45 * 60);
+    let mut waited = 0u64;
+    while std::time::Instant::now() < deadline {
+        if let Ok(v) = sim.snapshot(8000) {
+            if plausible(&v) {
+                return Some(v);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5000));
+        waited += 5;
+        if waited % 30 == 0 {
+            log(&format!("waiting for a valid flight... {waited}s"));
+        }
+    }
+    None
+}
+
+/// Values that look like a real atmosphere, not menu defaults.
+fn plausible(v: &[f64]) -> bool {
+    let temp_c = v.get(5).copied().unwrap_or(f64::NAN);
+    let pres_hpa = v.get(6).copied().unwrap_or(f64::NAN);
+    let lat = v.get(11).copied().unwrap_or(f64::NAN);
+    let lon = v.get(12).copied().unwrap_or(f64::NAN);
+    temp_c > -90.0
+        && temp_c < 60.0
+        && pres_hpa > 150.0
+        && pres_hpa < 1100.0
+        && lat.abs() <= 90.0
+        && lon.abs() <= 180.0
+        && (lat != 0.0 || lon != 0.0)
 }
 
 /// Re-read each candidate address and keep those matching the fresh truth.
