@@ -4,8 +4,7 @@ use std::ffi::c_void;
 
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{
-    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_GUARD, PAGE_READWRITE,
     PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
@@ -51,13 +50,8 @@ pub fn committed_regions() -> Vec<Region> {
             }
             let region_size = mbi.RegionSize;
             let base = mbi.Protect & 0xFF;
-            let read_ok = base == PAGE_READONLY
-                || base == PAGE_READWRITE
-                || base == PAGE_WRITECOPY
-                || base == PAGE_EXECUTE_READ
-                || base == PAGE_EXECUTE_READWRITE
-                || base == PAGE_EXECUTE_WRITECOPY;
-            // Weather lives in private heap; skip mapped asset files and images.
+            // Weather cells are writable private heap: only plain read/write data.
+            let read_ok = base == PAGE_READWRITE || base == PAGE_WRITECOPY;
             let readable = mbi.State == MEM_COMMIT
                 && read_ok
                 && (mbi.Protect & PAGE_GUARD) == 0
@@ -78,54 +72,88 @@ pub fn committed_regions() -> Vec<Region> {
     regions
 }
 
-/// Scan every committed region for any target value (f32 and f64), 4-byte aligned.
-/// `progress` is called after each region with (bytes_done, bytes_total).
-pub fn scan(
-    regions: &[Region],
+/// Scan every writable private region for any target value (f32 and f64),
+/// 4-byte aligned, across all CPU cores. Reads go through ReadProcessMemory so
+/// pages freed mid-scan can't fault us.
+pub fn scan(regions: &[Region], targets: &[Target], rel_tol: f64) -> Vec<Hit> {
+    let (lo, hi) = band(targets, rel_tol);
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+
+    // Bin-pack region indices into balanced groups by byte size.
+    let mut order: Vec<usize> = (0..regions.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(regions[i].size));
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); nthreads];
+    let mut load = vec![0usize; nthreads];
+    for i in order {
+        let t = (0..nthreads).min_by_key(|&k| load[k]).unwrap();
+        groups[t].push(i);
+        load[t] += regions[i].size;
+    }
+
+    let mut all = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                s.spawn(move || {
+                    let mut hits = Vec::new();
+                    let mut buf = vec![0u8; 256 << 10];
+                    for &i in group {
+                        scan_region(&regions[i], targets, rel_tol, lo, hi, &mut buf, &mut hits);
+                    }
+                    hits
+                })
+            })
+            .collect();
+        for h in handles {
+            all.extend(h.join().unwrap_or_default());
+        }
+    });
+    all
+}
+
+fn band(targets: &[Target], rel_tol: f64) -> (f64, f64) {
+    let mut lo = f64::MAX;
+    let mut hi = f64::MIN;
+    for t in targets {
+        let b = (t.value.abs() * rel_tol).max(1e-3);
+        lo = lo.min(t.value - b);
+        hi = hi.max(t.value + b);
+    }
+    (lo, hi)
+}
+
+fn scan_region(
+    region: &Region,
     targets: &[Target],
     rel_tol: f64,
-    mut progress: impl FnMut(usize, usize),
-) -> Vec<Hit> {
-    let total: usize = regions.iter().map(|r| r.size).sum();
-    let mut done = 0usize;
-    let mut f32_lo = f64::MAX;
-    let mut f32_hi = f64::MIN;
-    for t in targets {
-        let band = (t.value.abs() * rel_tol).max(1e-3);
-        f32_lo = f32_lo.min(t.value - band);
-        f32_hi = f32_hi.max(t.value + band);
-    }
-
-    // Copy memory through ReadProcessMemory (self): unmapped/freed pages return
-    // an error instead of faulting, so a live-mutating heap can't crash us.
-    const CHUNK: usize = 256 << 10;
+    lo: f64,
+    hi: f64,
+    buf: &mut [u8],
+    hits: &mut Vec<Hit>,
+) {
     let hproc = unsafe { GetCurrentProcess() };
-    let mut buf = vec![0u8; CHUNK];
-
-    let mut hits = Vec::new();
-    for region in regions {
-        let mut pos = 0usize;
-        while pos < region.size {
-            let want = CHUNK.min(region.size - pos);
-            let mut read = 0usize;
-            let ok = unsafe {
-                ReadProcessMemory(
-                    hproc,
-                    (region.base + pos) as *const _,
-                    buf.as_mut_ptr() as *mut _,
-                    want,
-                    &mut read,
-                )
-            };
-            if ok != 0 && read >= 8 {
-                scan_slice(&buf[..read], region.base + pos, targets, rel_tol, f32_lo, f32_hi, &mut hits);
-            }
-            pos += want;
+    let mut pos = 0usize;
+    while pos < region.size {
+        let want = buf.len().min(region.size - pos);
+        let mut read = 0usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                hproc,
+                (region.base + pos) as *const _,
+                buf.as_mut_ptr() as *mut _,
+                want,
+                &mut read,
+            )
+        };
+        if ok != 0 && read >= 8 {
+            scan_slice(&buf[..read], region.base + pos, targets, rel_tol, lo, hi, hits);
         }
-        done += region.size;
-        progress(done, total);
+        pos += want;
     }
-    hits
 }
 
 fn scan_slice(
@@ -133,15 +161,15 @@ fn scan_slice(
     base: usize,
     targets: &[Target],
     rel_tol: f64,
-    f32_lo: f64,
-    f32_hi: f64,
+    lo: f64,
+    hi: f64,
     hits: &mut Vec<Hit>,
 ) {
     let mut off = 0usize;
     while off + 4 <= bytes.len() {
         let v32 = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
             as f64;
-        if v32.is_finite() && v32 >= f32_lo && v32 <= f32_hi {
+        if v32 >= lo && v32 <= hi && v32.is_finite() {
             match_targets(hits, targets, rel_tol, base, off, v32, false);
         }
         if off + 8 <= bytes.len() {
@@ -149,7 +177,7 @@ fn scan_slice(
                 bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3],
                 bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7],
             ]);
-            if v64.is_finite() {
+            if v64 >= lo && v64 <= hi && v64.is_finite() {
                 match_targets(hits, targets, rel_tol, base, off, v64, true);
             }
         }

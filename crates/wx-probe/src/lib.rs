@@ -70,13 +70,7 @@ fn run() {
     ));
 
     let t0 = std::time::Instant::now();
-    let mut last_log = 0usize;
-    let hits = scan::scan(&regions, &targets, 2e-3, |done, total| {
-        if done - last_log >= 1_000_000_000 || done == total {
-            last_log = done;
-            log(&format!("  scan {:.0}/{:.0} MB", done as f64 / 1e6, total as f64 / 1e6));
-        }
-    });
+    let hits = scan::scan(&regions, &targets, 2e-3);
     log(&format!(
         "hits: {} (scan {:.1}s)",
         hits.len(),
