@@ -6,6 +6,7 @@
 mod analyze;
 mod graph;
 mod modules;
+mod weather;
 mod report;
 mod scan;
 mod simconnect;
@@ -187,6 +188,72 @@ fn run() {
         let bytes = (r.count * graph::NODE).min(2 << 20);
         let p = report_dir().join(format!("grid_{:x}.bin", r.base));
         let _ = fs::write(&p, scan::read_region(r.base, bytes));
+    }
+
+    // Static-offset reader: find the runtime weather struct by its exact field
+    // signature (from static RE) and read every field by name; detect the grid
+    // as an array of these structs at a fixed stride.
+    let t_w = std::time::Instant::now();
+    let bases = weather::find(&regions);
+    let arrays = weather::detect_arrays(&bases);
+    log(&format!(
+        "static weather: {} structs, {} arrays ({:.1}s)",
+        bases.len(),
+        arrays.len(),
+        t_w.elapsed().as_secs_f64()
+    ));
+    analysis.push_str("\n-- static-offset weather structs --\n");
+    analysis.push_str(&format!(
+        "found {} weather structs (exact field signature)\n",
+        bases.len()
+    ));
+    // The aircraft struct: its position matches the SimConnect truth lat/lon.
+    let (tlat, tlon) = (truth1[11], truth1[12]);
+    let aircraft = bases.iter().copied().find(|&b| {
+        let p: Vec<f64> = [0xa70, 0xa78, 0xa80]
+            .iter()
+            .map(|&o| scan::read_value(b + o, true).unwrap_or(f64::NAN))
+            .collect();
+        p.iter().any(|v| (v - tlat).abs() < 0.5) && p.iter().any(|v| (v - tlon).abs() < 0.5)
+    });
+    if let Some(b) = aircraft {
+        analysis.push_str(&format!("aircraft struct @0x{b:x} (matches SimConnect position):\n"));
+        for (name, v) in weather::read_struct(b) {
+            analysis.push_str(&format!("    {name:<20} = {v:.4}\n"));
+        }
+    } else {
+        analysis.push_str("no struct matched the aircraft position\n");
+    }
+    analysis.push_str(&format!("grid arrays (struct stride): {}\n", arrays.len()));
+    for a in arrays.iter().take(10) {
+        let (mut la, mut lo) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
+        for i in 0..a.count {
+            let base = a.base + i * a.stride;
+            for &o in &[0xa70usize, 0xa78, 0xa80] {
+                if let Some(v) = scan::read_value(base + o, true) {
+                    if (v - tlat).abs() < 2.0 {
+                        la.0 = la.0.min(v);
+                        la.1 = la.1.max(v);
+                    }
+                    if (v - tlon).abs() < 2.0 {
+                        lo.0 = lo.0.min(v);
+                        lo.1 = lo.1.max(v);
+                    }
+                }
+            }
+        }
+        let latsp = if la.1 >= la.0 { la.1 - la.0 } else { 0.0 };
+        let lonsp = if lo.1 >= lo.0 { lo.1 - lo.0 } else { 0.0 };
+        analysis.push_str(&format!(
+            "  array base=0x{:x} stride=0x{:x}({}) count={} latspread={:.4} lonspread={:.4}{}\n",
+            a.base, a.stride, a.stride, a.count, latsp, lonsp,
+            if latsp > 1e-4 || lonsp > 1e-4 { "  <= SPATIAL GRID" } else { "" },
+        ));
+    }
+    if let Some(a) = arrays.first() {
+        let bytes = (a.count * a.stride).min(2 << 20);
+        let p = report_dir().join(format!("wxgrid_{:x}.bin", a.base));
+        let _ = fs::write(&p, scan::read_region(a.base, bytes));
     }
 
     let stats = format!(
