@@ -100,11 +100,22 @@ between neighbours) and the 128-wide window recenters on the aircraft in
 **discrete jumps** (a 6-min straight leg at M0.9 showed a shift in one 90 s
 interval and none in others).
 
-**Open (route-2 wall):** turning a cell's array index into lat/lon needs the
-grid object's window origin + tile size (the `>>shift`/mask applied to the packed
-global coord), which is inside the grid's virtual interpolation method. Scale
-constants alone don't give degrees-per-cell. Close it by disassembling that
-method, or empirically by teleporting a known distance and reading the index jump.
+**Open (route-2 wall, precisely characterized):** turning a cell's array index
+into lat/lon needs the grid's interpolation method, which both sampler paths
+reach through a **CFG-guarded indirect call** — every `call qword ptr [rip+…]`
+in the sampler goes through one slot (RVA 0x4e9c590) whose target is a bare
+`jmp rax` (`_guard_dispatch_icall`). The real method address is loaded into rax
+at runtime from the grid object's vtable (`mov rax,[obj+0x148]` → dispatch), so
+it is **not statically resolvable** — a live grid-object instance is required to
+read its vtable → method, then disassemble that for the origin + step + 128/256
+indexing. Empirical teleport is confounded: the grid is world-anchored and does
+not translate (freezing lat/lon also pauses streaming). Remaining routes: a live
+breakpoint at the sampler call (x64dbg) to grab rax + the grid object, or an
+in-process hook from the probe.
+
+Second sampler path (0x144c252) multiplies lat/lon/alt by π/180 (const @
+0x4f7c670) and passes **radian f64** coords to the grid method, confirming the
+method does the tile indexing internally.
 
 ## Cloud profile in the cell
 

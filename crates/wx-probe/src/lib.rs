@@ -247,41 +247,46 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
 
-    // Automated teleport georef: freeze, jump a known +dlat, read how far the
-    // grid shifts, restore. A clean known displacement with no async-fly noise.
+    // Grid-object hunt: find pointers into the cell array; the grid object that
+    // owns it holds the origin + tile size that map a cell index to lat/lon, and
+    // a vtable (first qword into module .text) to the interpolation method.
     if let Some(g) = grids.first() {
-        let gb = g.base;
-        let bytes = (g.count * weather::CELL).min(8 << 20);
-        const DLAT: f64 = 0.5;
-        if let Ok(before) = sim.snapshot(8000) {
-            let (lat0, lon0, alt0) = (before[11], before[12], before[10]);
-            let _ = fs::write(report_dir().join("tele_before.bin"), scan::read_region(gb, bytes));
-            log(&format!("teleport: from lat={lat0:.6} lon={lon0:.6} alt_m={alt0:.1}, +{DLAT} lat"));
-            // Hold altitude/attitude (not lat/lon) so the plane doesn't fall,
-            // then write the new position and poll until the read-back confirms.
-            sim.freeze_alt_att(true);
-            for _ in 0..8 {
-                let _ = sim.set_position(lat0 + DLAT, lon0, alt0);
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                if let Ok(s) = sim.snapshot(6000) {
-                    if (s[11] - (lat0 + DLAT)).abs() < 0.05 {
-                        break;
-                    }
+        let header = g.base.saturating_sub(weather::CELL); // array start incl. header
+        let (lo, hi) = (header.saturating_sub(0x200), g.base + 0x200);
+        let text = modules::main_module_range();
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for region in &regions {
+            let bytes = scan::read_region(region.base, region.size);
+            let mut o = 0usize;
+            while o + 8 <= bytes.len() {
+                let v = usize::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+                if v >= lo && v <= hi {
+                    hits.push((region.base + o, v));
                 }
+                o += 8;
             }
-            // Pin lat/lon and let the weather grid re-stream to the new location.
-            sim.freeze_latlon(true);
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            let arrived = sim.snapshot(6000).map(|s| s[11]).unwrap_or(lat0 + DLAT);
-            let _ = fs::write(report_dir().join("tele_after.bin"), scan::read_region(gb, bytes));
-            log(&format!("teleport: settled lat={arrived:.6} dlat={:.6}", arrived - lat0));
-            // Release and restore.
-            sim.freeze_latlon(false);
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = sim.set_position(lat0, lon0, alt0);
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            sim.freeze_alt_att(false);
-            log("teleport georef complete");
+        }
+        log(&format!(
+            "grid-object hunt: {} pointers into [0x{lo:x},0x{hi:x}] (text=[0x{:x},0x{:x}])",
+            hits.len(),
+            text.0,
+            text.1
+        ));
+        let mut dumped = 0;
+        for (i, (addr, val)) in hits.iter().enumerate() {
+            // Is the containing object a C++ object? first qword of the object
+            // (near this pointer) should be a vtable in .text. Check a few bases.
+            let vt = scan::read_u64(addr.saturating_sub(0x8)).unwrap_or(0) as usize;
+            let obj_vtable = (text.0..text.1).contains(&vt);
+            log(&format!(
+                "  ptr[{i}] @0x{addr:x} -> 0x{val:x}{}",
+                if obj_vtable { "  <= preceded by vtable" } else { "" }
+            ));
+            if dumped < 24 {
+                let p = report_dir().join(format!("gridobj_{i}_{addr:x}.bin"));
+                let _ = fs::write(&p, scan::read_region(addr.saturating_sub(0x100), 0x200));
+                dumped += 1;
+            }
         }
     }
 

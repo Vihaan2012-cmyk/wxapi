@@ -40,6 +40,18 @@ pub fn list() -> Vec<Module> {
     out
 }
 
+/// [base, base+size) of the main sim executable (for "is this a module/vtable
+/// pointer?" checks). Falls back to the first module.
+pub fn main_module_range() -> (usize, usize) {
+    let mods = list();
+    for m in &mods {
+        if m.name.to_lowercase().starts_with("flightsimulator") {
+            return (m.base, m.base + m.size);
+        }
+    }
+    mods.first().map(|m| (m.base, m.base + m.size)).unwrap_or((0, 0))
+}
+
 /// "module.dll+0xRVA" if the address is inside a module, else "heap".
 pub fn describe(modules: &[Module], addr: usize) -> String {
     for m in modules {
