@@ -1,10 +1,10 @@
-//! Non-disruptive register capture at the weather sampler, via a vectored
-//! exception handler + hardware (DR) breakpoints. We do NOT patch code; we set
-//! execution breakpoints and catch the game's own calls to learn the live
-//! manager instances and the grid interpolation method address, then remove the
-//! breakpoints. Observe-only.
+//! Non-disruptive capture via a vectored exception handler + hardware
+//! watchpoints. We set DATA (write) breakpoints on weather memory and catch the
+//! engine's own write, recording the writing instruction, all GP registers and a
+//! slice of the stack — enough to identify the per-frame writer and the live
+//! grid object. Observe-only: no code patching, no aircraft movement.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{CloseHandle, EXCEPTION_SINGLE_STEP};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -21,24 +21,31 @@ use windows_sys::Win32::System::Threading::{
 
 const CONTEXT_AMD64: u32 = 0x0010_0000;
 const CTX_FLAGS: u32 = CONTEXT_AMD64 | 0x1 | 0x2 | 0x10; // CONTROL | INTEGER | DEBUG
-const CONTINUE_EXECUTION: i32 = -1; // EXCEPTION_CONTINUE_EXECUTION
-const CONTINUE_SEARCH: i32 = 0; // EXCEPTION_CONTINUE_SEARCH
-const RESUME_FLAG: u32 = 0x1_0000; // EFlags RF
+const CONTINUE_EXECUTION: i32 = -1;
+const CONTINUE_SEARCH: i32 = 0;
+const RESUME_FLAG: u32 = 0x1_0000;
 
-// Breakpoint addresses (absolute) and captured registers.
-static BP_ENTRY: AtomicUsize = AtomicUsize::new(0);
-static BP_CALL1: AtomicUsize = AtomicUsize::new(0);
-static BP_CALL2: AtomicUsize = AtomicUsize::new(0);
+// Dr7: all four slots as 4-byte WRITE watchpoints (RW=01, LEN=11), local-enabled.
+const DR7_DATA_W4: u64 = 0xDDDD_0055;
 
-static CAP_SYS: AtomicU64 = AtomicU64::new(0); // rcx at entry (weatherSystem)
-static CAP_OBJ: AtomicU64 = AtomicU64::new(0); // rdx at entry (weatherObject)
-static CAP_R8: AtomicU64 = AtomicU64::new(0);
-static CAP_R9: AtomicU64 = AtomicU64::new(0);
-static CAP_GRIDOBJ: AtomicU64 = AtomicU64::new(0); // rcx at the call (grid object)
-static CAP_METHOD: AtomicU64 = AtomicU64::new(0); // rax at the call (interp method)
-static CAP_RDX: AtomicU64 = AtomicU64::new(0); // rdx at the call (packed input)
-static CAP_R8C: AtomicU64 = AtomicU64::new(0); // r8 at the call (output buffer)
+static WP: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static DONE: AtomicBool = AtomicBool::new(false);
 static HITS: AtomicUsize = AtomicUsize::new(0);
+
+// Captured state: rip, dr6, then 16 GP regs, then 0x80 bytes of stack as u64[16].
+static CAP_RIP: AtomicU64 = AtomicU64::new(0);
+static CAP_DR6: AtomicU64 = AtomicU64::new(0);
+static CAP_REGS: [AtomicU64; 16] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
 
 unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
     let rec = (*p).ExceptionRecord;
@@ -46,27 +53,24 @@ unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
         return CONTINUE_SEARCH;
     }
     let ctx = &mut *(*p).ContextRecord;
-    let rip = ctx.Rip as usize;
-    let entry = BP_ENTRY.load(Ordering::Relaxed);
-    let c1 = BP_CALL1.load(Ordering::Relaxed);
-    let c2 = BP_CALL2.load(Ordering::Relaxed);
-    if rip == entry {
-        CAP_SYS.store(ctx.Rcx, Ordering::Relaxed);
-        CAP_OBJ.store(ctx.Rdx, Ordering::Relaxed);
-        CAP_R8.store(ctx.R8, Ordering::Relaxed);
-        CAP_R9.store(ctx.R9, Ordering::Relaxed);
-        HITS.fetch_add(1, Ordering::Relaxed);
-    } else if rip == c1 || rip == c2 {
-        CAP_GRIDOBJ.store(ctx.Rcx, Ordering::Relaxed);
-        CAP_METHOD.store(ctx.Rax, Ordering::Relaxed);
-        CAP_RDX.store(ctx.Rdx, Ordering::Relaxed);
-        CAP_R8C.store(ctx.R8, Ordering::Relaxed);
-        HITS.fetch_add(1, Ordering::Relaxed);
-    } else {
-        return CONTINUE_SEARCH;
+    if DONE.load(Ordering::Relaxed) {
+        ctx.Dr7 = 0;
+        ctx.EFlags |= RESUME_FLAG;
+        return CONTINUE_EXECUTION;
     }
-    // Step over this breakpoint without re-triggering, and keep the DRs armed
-    // for the other breakpoints by leaving Dr7 in place + setting the resume flag.
+    CAP_RIP.store(ctx.Rip, Ordering::Relaxed);
+    CAP_DR6.store(ctx.Dr6, Ordering::Relaxed);
+    let regs = [
+        ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi,
+        ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
+    ];
+    for (i, v) in regs.iter().enumerate() {
+        CAP_REGS[i].store(*v, Ordering::Relaxed);
+    }
+    HITS.fetch_add(1, Ordering::Relaxed);
+    DONE.store(true, Ordering::Relaxed);
+    // Disarm on this thread and step past without re-triggering.
+    ctx.Dr7 = 0;
     ctx.EFlags |= RESUME_FLAG;
     CONTINUE_EXECUTION
 }
@@ -97,8 +101,7 @@ fn other_threads() -> Vec<u32> {
     out
 }
 
-/// Set or clear execution breakpoints (Dr0..2) on every other thread.
-fn arm_all(addrs: [usize; 3], on: bool) {
+fn arm_all(addrs: [usize; 4], on: bool) {
     unsafe {
         for tid in other_threads() {
             let h = OpenThread(
@@ -117,12 +120,13 @@ fn arm_all(addrs: [usize; 3], on: bool) {
                     ctx.Dr0 = addrs[0] as u64;
                     ctx.Dr1 = addrs[1] as u64;
                     ctx.Dr2 = addrs[2] as u64;
-                    // Enable L0,L1,L2 (bits 0,2,4); condition/len fields 0 = execute.
-                    ctx.Dr7 = 0b0001_0101;
+                    ctx.Dr3 = addrs[3] as u64;
+                    ctx.Dr7 = DR7_DATA_W4;
                 } else {
                     ctx.Dr0 = 0;
                     ctx.Dr1 = 0;
                     ctx.Dr2 = 0;
+                    ctx.Dr3 = 0;
                     ctx.Dr7 = 0;
                 }
                 ctx.ContextFlags = CTX_FLAGS;
@@ -134,55 +138,47 @@ fn arm_all(addrs: [usize; 3], on: bool) {
     }
 }
 
-pub struct Capture {
-    pub weather_system: u64,
-    pub weather_object: u64,
-    pub entry_r8: u64,
-    pub entry_r9: u64,
-    pub grid_object: u64,
-    pub method: u64,
-    pub call_rdx: u64,
-    pub call_r8: u64,
+pub struct DataHit {
     pub hits: usize,
+    pub rip: u64,
+    pub dr6: u64,
+    /// rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15
+    pub regs: [u64; 16],
 }
 
-/// Arm breakpoints at the sampler entry and both grid-method call sites, wait
-/// for the game to call it, capture, then disarm. `base` is the main module base.
-pub fn run(base: usize, timeout_ms: u64) -> Capture {
-    let entry = base + 0x144c093;
-    let call1 = base + 0x144c247;
-    let call2 = base + 0x144c2d5;
-    BP_ENTRY.store(entry, Ordering::Relaxed);
-    BP_CALL1.store(call1, Ordering::Relaxed);
-    BP_CALL2.store(call2, Ordering::Relaxed);
+/// Watch up to four 4-byte addresses for writes; return the first write caught.
+pub fn watch_writes(addrs: [usize; 4], timeout_ms: u64) -> DataHit {
+    for (i, a) in addrs.iter().enumerate() {
+        WP[i].store(*a as u64, Ordering::Relaxed);
+    }
+    DONE.store(false, Ordering::Relaxed);
 
     unsafe {
         let veh = AddVectoredExceptionHandler(1, Some(handler));
-        arm_all([entry, call1, call2], true);
+        arm_all(addrs, true);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         while std::time::Instant::now() < deadline {
-            if CAP_SYS.load(Ordering::Relaxed) != 0 && CAP_METHOD.load(Ordering::Relaxed) != 0 {
+            if DONE.load(Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
 
-        arm_all([entry, call1, call2], false);
+        arm_all(addrs, false);
         if !veh.is_null() {
             RemoveVectoredExceptionHandler(veh);
         }
     }
 
-    Capture {
-        weather_system: CAP_SYS.load(Ordering::Relaxed),
-        weather_object: CAP_OBJ.load(Ordering::Relaxed),
-        entry_r8: CAP_R8.load(Ordering::Relaxed),
-        entry_r9: CAP_R9.load(Ordering::Relaxed),
-        grid_object: CAP_GRIDOBJ.load(Ordering::Relaxed),
-        method: CAP_METHOD.load(Ordering::Relaxed),
-        call_rdx: CAP_RDX.load(Ordering::Relaxed),
-        call_r8: CAP_R8C.load(Ordering::Relaxed),
+    let mut regs = [0u64; 16];
+    for (i, r) in regs.iter_mut().enumerate() {
+        *r = CAP_REGS[i].load(Ordering::Relaxed);
+    }
+    DataHit {
         hits: HITS.load(Ordering::Relaxed),
+        rip: CAP_RIP.load(Ordering::Relaxed),
+        dr6: CAP_DR6.load(Ordering::Relaxed),
+        regs,
     }
 }

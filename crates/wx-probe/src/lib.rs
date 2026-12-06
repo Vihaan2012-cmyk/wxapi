@@ -248,51 +248,48 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
 
-    // Non-disruptive capture at the sampler: hardware breakpoints catch the
-    // game's own weather call to recover the manager instances and the grid
-    // interpolation method (behind CFG), for disasm and/or direct calls.
-    {
+    // Non-disruptive: watch grid-cell WRITES to find the per-frame updater. Set
+    // data breakpoints on the temperature field of four spread-out cells; when
+    // the engine rewrites one, capture the writing instruction, registers and
+    // stack -> the updater function and the live grid object (origin/step).
+    if let Some(g) = grids.first() {
         let base = modules::main_module_range().0;
-        log(&format!("capture: arming HW breakpoints at sampler (base=0x{base:x})"));
-        let cap = capture::run(base, 15000);
+        let watch = [
+            g.base + 1 * weather::CELL + 0x04,
+            g.base + 4000 * weather::CELL + 0x04,
+            g.base + 9000 * weather::CELL + 0x04,
+            g.base + (g.count.saturating_sub(8)) * weather::CELL + 0x04,
+        ];
         log(&format!(
-            "capture: hits={} weatherSystem=0x{:x} weatherObject=0x{:x} gridObject=0x{:x} method=0x{:x} call_rdx=0x{:x} call_r8=0x{:x}",
-            cap.hits, cap.weather_system, cap.weather_object, cap.grid_object, cap.method, cap.call_rdx, cap.call_r8
+            "watch writes @ 0x{:x} 0x{:x} 0x{:x} 0x{:x}",
+            watch[0], watch[1], watch[2], watch[3]
         ));
-        if cap.method != 0 {
-            let rva = cap.method.wrapping_sub(base as u64);
-            log(&format!("capture: method rva=0x{rva:x}"));
+        let hit = capture::watch_writes(watch, 20000);
+        if hit.hits == 0 {
+            log("watch: no cell write caught in 20s (weather static?)");
+        } else {
+            let rva = hit.rip.wrapping_sub(base as u64);
+            let names = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+            log(&format!("watch HIT: rip=0x{:x} (rva 0x{rva:x}) dr6=0x{:x}", hit.rip, hit.dr6));
+            for (n, v) in names.iter().zip(hit.regs.iter()) {
+                log(&format!("    {n}=0x{v:x}"));
+            }
+            // Writer code around rip, and the stack for return addresses.
             let _ = fs::write(
-                report_dir().join(format!("method_{rva:x}.bin")),
-                scan::read_region(cap.method as usize, 0x1000),
+                report_dir().join(format!("writer_{rva:x}.bin")),
+                scan::read_region(hit.rip.saturating_sub(0x60) as usize, 0x100),
             );
-        }
-        if cap.grid_object != 0 {
-            let _ = fs::write(
-                report_dir().join("gridobject.bin"),
-                scan::read_region(cap.grid_object as usize, 0x400),
-            );
-            if let Some(vt) = scan::read_u64(cap.grid_object as usize) {
-                log(&format!("capture: gridObject vtable=0x{vt:x}"));
-                let _ = fs::write(
-                    report_dir().join("gridvtable.bin"),
-                    scan::read_region(vt as usize, 0x400),
-                );
+            let rsp = hit.regs[4] as usize;
+            let _ = fs::write(report_dir().join("writer_stack.bin"), scan::read_region(rsp, 0x200));
+            // Any register pointing at the grid array region is the grid object/buffer.
+            for (n, v) in names.iter().zip(hit.regs.iter()) {
+                let p = *v as usize;
+                if p >= g.base.saturating_sub(0x2000) && p <= g.base + g.count * weather::CELL {
+                    log(&format!("    {n} points into grid region (+0x{:x} from base)", p.wrapping_sub(g.base)));
+                }
             }
         }
-        if cap.weather_object != 0 {
-            let _ = fs::write(
-                report_dir().join("weatherobject.bin"),
-                scan::read_region(cap.weather_object as usize, 0x400),
-            );
-        }
-        if cap.call_rdx != 0 {
-            let _ = fs::write(
-                report_dir().join("call_input.bin"),
-                scan::read_region(cap.call_rdx as usize, 0x100),
-            );
-        }
-        log("capture complete");
+        log("watch complete");
     }
 
     // Live feed: serve the located WeatherGrid on localhost for as long as the
