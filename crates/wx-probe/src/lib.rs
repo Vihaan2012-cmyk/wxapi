@@ -247,47 +247,46 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
 
-    // Grid-object hunt: find pointers into the cell array; the grid object that
-    // owns it holds the origin + tile size that map a cell index to lat/lon, and
-    // a vtable (first qword into module .text) to the interpolation method.
-    if let Some(g) = grids.first() {
-        let header = g.base.saturating_sub(weather::CELL); // array start incl. header
-        let (lo, hi) = (header.saturating_sub(0x200), g.base + 0x200);
-        let text = modules::main_module_range();
-        let mut hits: Vec<(usize, usize)> = Vec::new();
-        for region in &regions {
-            let bytes = scan::read_region(region.base, region.size);
-            let mut o = 0usize;
-            while o + 8 <= bytes.len() {
-                let v = usize::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-                if v >= lo && v <= hi {
-                    hits.push((region.base + o, v));
-                }
-                o += 8;
+    // Route 2: sample weather at points WE choose. Place the sample point at each
+    // coordinate and read the engine-interpolated ambient there; location is known
+    // by construction. Records the actual read-back position (honest geolocation).
+    if let Ok(o) = sim.snapshot(8000) {
+        let (lat0, lon0, alt0) = (o[11], o[12], o[10]);
+        log(&format!("route2 sample: origin lat={lat0:.4} lon={lon0:.4} alt_m={alt0:.0}"));
+        let mut csv = String::from(
+            "set_lat,set_lon,set_alt,lat,lon,alt_m,temp_c,pres_hpa,wind_kt,wind_dir,density,vis_m,slp_hpa\n",
+        );
+        let sample = |sim: &mut Sim, csv: &mut String, lat: f64, lon: f64, alt: f64| {
+            let _ = sim.set_position(lat, lon, alt);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let _ = sim.snapshot(6000); // settle
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Ok(s) = sim.snapshot(6000) {
+                csv.push_str(&format!(
+                    "{lat:.4},{lon:.4},{alt:.0},{:.4},{:.4},{:.0},{:.2},{:.2},{:.2},{:.1},{:.4},{:.0},{:.2}\n",
+                    s[11], s[12], s[10], s[5], s[6], s[3], s[4], s[7], s[8], s[9]
+                ));
+                log(&format!(
+                    "  set({lat:.3},{lon:.3},{alt:.0}) -> temp={:.1}C pres={:.1}hPa vis={:.0}m",
+                    s[5], s[6], s[8]
+                ));
+            }
+        };
+
+        // Vertical profile at the origin: shows the lapse rate (altitude axis).
+        for &alt in &[600.0, 1500.0, 3000.0, 4500.0, 6000.0, 7500.0, 9000.0, 10500.0] {
+            sample(&mut sim, &mut csv, lat0, lon0, alt);
+        }
+        // Horizontal 3x3 at origin altitude (lat/lon axes).
+        for iy in -1..=1 {
+            for ix in -1..=1 {
+                sample(&mut sim, &mut csv, lat0 + iy as f64 * 0.3, lon0 + ix as f64 * 0.3, alt0);
             }
         }
-        log(&format!(
-            "grid-object hunt: {} pointers into [0x{lo:x},0x{hi:x}] (text=[0x{:x},0x{:x}])",
-            hits.len(),
-            text.0,
-            text.1
-        ));
-        let mut dumped = 0;
-        for (i, (addr, val)) in hits.iter().enumerate() {
-            // Is the containing object a C++ object? first qword of the object
-            // (near this pointer) should be a vtable in .text. Check a few bases.
-            let vt = scan::read_u64(addr.saturating_sub(0x8)).unwrap_or(0) as usize;
-            let obj_vtable = (text.0..text.1).contains(&vt);
-            log(&format!(
-                "  ptr[{i}] @0x{addr:x} -> 0x{val:x}{}",
-                if obj_vtable { "  <= preceded by vtable" } else { "" }
-            ));
-            if dumped < 24 {
-                let p = report_dir().join(format!("gridobj_{i}_{addr:x}.bin"));
-                let _ = fs::write(&p, scan::read_region(addr.saturating_sub(0x100), 0x200));
-                dumped += 1;
-            }
-        }
+
+        let _ = fs::write(report_dir().join("sample_grid.csv"), &csv);
+        let _ = sim.set_position(lat0, lon0, alt0);
+        log("route2 sample complete -> sample_grid.csv");
     }
 
     // Live feed: serve the located WeatherGrid on localhost for as long as the

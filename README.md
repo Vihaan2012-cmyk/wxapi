@@ -14,7 +14,11 @@ The injected probe serves JSON on `http://127.0.0.1:8799` once a flight is activ
 - `GET /cell?i=N` — cell N decoded: MSL/ground pressure (Pa), surface/MSL/level temperature (K), wind speed (m/s) and direction (rad), air density (kg/m³), dewpoint (K), visibility (m), the 14 vertical level altitudes (m), and 12 per-layer cloud-cover values.
 - `GET /health` — whether the grid has been located, its cell count, and when it last updated.
 
-Cells carry weather only; their geographic position is the implicit grid index. Mapping cell index ↔ lat/lon is the next step.
+Cells carry weather only; their geographic position is the implicit grid index (the engine indexes the grid by a CFG-dispatched, world-anchored transform — see the [RE notes](docs/re/weather-struct.md)).
+
+## Point sampling (coordinates you choose)
+
+Because the grid's internal cell→lat/lon mapping is locked behind a runtime vtable call, wxapi instead samples **at coordinates it provides**: it places the sample point at each requested (lat, lon, alt) and reads the engine-interpolated ambient weather there, recording the actual read-back position. A vertical sweep reproduces the standard atmospheric lapse rate (−6.5 °C/km) with monotonic pressure — i.e. correct, altitude-resolved weather at an arbitrary point. This is how a client's 4D (x, y, z, time) grid is answered: one geolocated sample per point, no cell-index guesswork.
 
 ## Planned
 
