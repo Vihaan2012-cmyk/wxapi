@@ -247,6 +247,30 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
 
+    // Georef capture: several (aircraft position, full grid) samples across a
+    // ~6 min straight leg. Cross-correlating grids gives the cell shift; the
+    // SimConnect position delta gives degrees moved -> spacing + anchoring.
+    if let Some(g) = grids.first() {
+        let gb = g.base;
+        let bytes = (g.count * weather::CELL).min(8 << 20);
+        let waits = [0u64, 90, 90, 90, 90]; // samples at 0,1.5,3,4.5,6 min
+        for (k, wait) in waits.iter().enumerate() {
+            if *wait > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(*wait));
+            }
+            if let Ok(t) = sim.snapshot(8000) {
+                log(&format!(
+                    "georef s{k}: lat={:.6} lon={:.6} alt_m={:.1} temp_c={:.2}",
+                    t[11], t[12], t[10], t[5]
+                ));
+            }
+            let p = report_dir().join(format!("georef_s{k}.bin"));
+            let _ = fs::write(&p, scan::read_region(gb, bytes));
+            log(&format!("georef s{k}: grid dumped from 0x{gb:x}"));
+        }
+        log("georef capture complete");
+    }
+
     // Live feed: serve the located WeatherGrid on localhost for as long as the
     // sim runs. Cells are read on request; the grid base is re-validated.
     let state = feed::shared();

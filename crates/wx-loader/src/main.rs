@@ -77,6 +77,7 @@ fn cmd_read(args: &[String]) {
         std::process::exit(1);
     };
     let mut addr: Option<usize> = None;
+    let mut rva: Option<usize> = None;
     let mut len: Option<usize> = None;
     let mut out: Option<PathBuf> = None;
     let mut it = args.iter();
@@ -84,6 +85,9 @@ fn cmd_read(args: &[String]) {
         match a.as_str() {
             "--addr" => {
                 addr = it.next().and_then(|s| parse_usize(s));
+            }
+            "--rva" => {
+                rva = it.next().and_then(|s| parse_usize(s));
             }
             "--len" => {
                 len = it.next().and_then(|s| parse_usize(s));
@@ -94,8 +98,20 @@ fn cmd_read(args: &[String]) {
             _ => {}
         }
     }
+    if let Some(rva) = rva {
+        match proc::module_of(pid, &name) {
+            Some((base, _)) => {
+                println!("{name} base=0x{base:x} rva=0x{rva:x} -> 0x{:x}", base + rva);
+                addr = Some(base + rva);
+            }
+            None => {
+                eprintln!("could not find module {name}");
+                std::process::exit(1);
+            }
+        }
+    }
     let (Some(addr), Some(len)) = (addr, len) else {
-        eprintln!("read needs --addr H --len N");
+        eprintln!("read needs --addr H --len N (or --rva H --len N)");
         print_usage();
         std::process::exit(2);
     };
