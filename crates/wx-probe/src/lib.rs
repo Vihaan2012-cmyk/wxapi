@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 mod analyze;
+mod feed;
 mod graph;
 mod modules;
 mod weather;
@@ -276,7 +277,27 @@ fn run() {
         Ok(()) => log(&format!("report written: {}", path.display())),
         Err(e) => log(&format!("report write failed: {e}")),
     }
+
+    // Live feed: expose the static reader's output on localhost for as long as
+    // the sim runs. Grid arrays are published once; the aircraft struct is
+    // re-read every second so clients see current weather.
+    let state = feed::shared();
+    {
+        let mut snap = state.lock().unwrap_or_else(|e| e.into_inner());
+        snap.arrays = arrays.iter().map(|a| (a.base, a.stride, a.count)).collect();
+        snap.aircraft_base = aircraft;
+        if let Some(b) = aircraft {
+            snap.fields = weather::read_struct(b);
+        }
+    }
+    let server = state.clone();
+    std::thread::spawn(move || feed::serve(server, feed::PORT));
+    log(&format!(
+        "feed serving on http://127.0.0.1:{} (/weather /grid /health)",
+        feed::PORT
+    ));
     log("probe done");
+    feed::refresh(&state, aircraft, tlat, tlon);
 }
 
 /// Poll until SimConnect reports a plausible in-flight snapshot twice in a row
