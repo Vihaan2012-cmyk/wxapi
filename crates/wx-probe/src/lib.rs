@@ -191,70 +191,39 @@ fn run() {
         let _ = fs::write(&p, scan::read_region(r.base, bytes));
     }
 
-    // Static-offset reader: find the runtime weather struct by its exact field
-    // signature (from static RE) and read every field by name; detect the grid
-    // as an array of these structs at a fixed stride.
+    // Static grid reader: find the engine WeatherGrid (128x128 cells of 256B)
+    // by the cell signature, and report the largest array.
     let t_w = std::time::Instant::now();
-    let bases = weather::find(&regions);
-    let arrays = weather::detect_arrays(&bases);
+    let cells = weather::find_cells(&regions);
+    let grids = weather::detect_grids(&cells);
     log(&format!(
-        "static weather: {} structs, {} arrays ({:.1}s)",
-        bases.len(),
-        arrays.len(),
+        "static grid: {} cell signatures, {} grids ({:.1}s)",
+        cells.len(),
+        grids.len(),
         t_w.elapsed().as_secs_f64()
     ));
-    analysis.push_str("\n-- static-offset weather structs --\n");
-    analysis.push_str(&format!(
-        "found {} weather structs (exact field signature)\n",
-        bases.len()
-    ));
-    // The aircraft struct: its position matches the SimConnect truth lat/lon.
-    let (tlat, tlon) = (truth1[11], truth1[12]);
-    let aircraft = bases.iter().copied().find(|&b| {
-        let p: Vec<f64> = [0xa70, 0xa78, 0xa80]
-            .iter()
-            .map(|&o| scan::read_value(b + o, true).unwrap_or(f64::NAN))
-            .collect();
-        p.iter().any(|v| (v - tlat).abs() < 0.5) && p.iter().any(|v| (v - tlon).abs() < 0.5)
-    });
-    if let Some(b) = aircraft {
-        analysis.push_str(&format!("aircraft struct @0x{b:x} (matches SimConnect position):\n"));
-        for (name, v) in weather::read_struct(b) {
-            analysis.push_str(&format!("    {name:<20} = {v:.4}\n"));
-        }
-    } else {
-        analysis.push_str("no struct matched the aircraft position\n");
-    }
-    analysis.push_str(&format!("grid arrays (struct stride): {}\n", arrays.len()));
-    for a in arrays.iter().take(10) {
-        let (mut la, mut lo) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
-        for i in 0..a.count {
-            let base = a.base + i * a.stride;
-            for &o in &[0xa70usize, 0xa78, 0xa80] {
-                if let Some(v) = scan::read_value(base + o, true) {
-                    if (v - tlat).abs() < 2.0 {
-                        la.0 = la.0.min(v);
-                        la.1 = la.1.max(v);
-                    }
-                    if (v - tlon).abs() < 2.0 {
-                        lo.0 = lo.0.min(v);
-                        lo.1 = lo.1.max(v);
-                    }
-                }
-            }
-        }
-        let latsp = if la.1 >= la.0 { la.1 - la.0 } else { 0.0 };
-        let lonsp = if lo.1 >= lo.0 { lo.1 - lo.0 } else { 0.0 };
+    analysis.push_str("\n-- static WeatherGrid --\n");
+    analysis.push_str(&format!("cell signatures found: {}\n", cells.len()));
+    for g in grids.iter().take(6) {
         analysis.push_str(&format!(
-            "  array base=0x{:x} stride=0x{:x}({}) count={} latspread={:.4} lonspread={:.4}{}\n",
-            a.base, a.stride, a.stride, a.count, latsp, lonsp,
-            if latsp > 1e-4 || lonsp > 1e-4 { "  <= SPATIAL GRID" } else { "" },
+            "  grid base=0x{:x} count={} (stride 0x{:x})\n",
+            g.base, g.count, weather::CELL
         ));
     }
-    if let Some(a) = arrays.first() {
-        let bytes = (a.count * a.stride).min(2 << 20);
-        let p = report_dir().join(format!("wxgrid_{:x}.bin", a.base));
-        let _ = fs::write(&p, scan::read_region(a.base, bytes));
+    if let Some(g) = grids.first() {
+        let cb = g.base + weather::CELL;
+        analysis.push_str(&format!(
+            "largest grid @0x{:x}: {} cells; cell[1] @0x{cb:x}:\n",
+            g.base, g.count
+        ));
+        for (name, v) in weather::read_cell(cb) {
+            analysis.push_str(&format!("    {name:<20} = {v:.4}\n"));
+        }
+        let lv: Vec<String> = weather::levels(cb).iter().map(|v| format!("{v:.0}")).collect();
+        analysis.push_str(&format!("    levels_m            = [{}]\n", lv.join(", ")));
+        let bytes = (g.count * weather::CELL).min(8 << 20);
+        let p = report_dir().join(format!("wxgrid_{:x}.bin", g.base));
+        let _ = fs::write(&p, scan::read_region(g.base, bytes));
     }
 
     let stats = format!(
@@ -278,26 +247,24 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
 
-    // Live feed: expose the static reader's output on localhost for as long as
-    // the sim runs. Grid arrays are published once; the aircraft struct is
-    // re-read every second so clients see current weather.
+    // Live feed: serve the located WeatherGrid on localhost for as long as the
+    // sim runs. Cells are read on request; the grid base is re-validated.
     let state = feed::shared();
-    {
+    if let Some(g) = grids.first() {
         let mut snap = state.lock().unwrap_or_else(|e| e.into_inner());
-        snap.arrays = arrays.iter().map(|a| (a.base, a.stride, a.count)).collect();
-        snap.aircraft_base = aircraft;
-        if let Some(b) = aircraft {
-            snap.fields = weather::read_struct(b);
-        }
+        snap.grid_base = Some(g.base);
+        snap.grid_count = g.count;
     }
-    let server = state.clone();
-    std::thread::spawn(move || feed::serve(server, feed::PORT));
-    log(&format!(
-        "feed serving on http://127.0.0.1:{} (/weather /grid /health)",
-        feed::PORT
-    ));
+    let port = feed::serve(state.clone());
+    if port != 0 {
+        log(&format!(
+            "feed serving on http://127.0.0.1:{port} (/grid /cell?i=N /health)"
+        ));
+    } else {
+        log("feed: no localhost port available");
+    }
     log("probe done");
-    feed::refresh(&state, aircraft, tlat, tlon);
+    feed::refresh(&state);
 }
 
 /// Poll until SimConnect reports a plausible in-flight snapshot twice in a row

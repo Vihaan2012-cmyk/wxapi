@@ -40,6 +40,45 @@ spatial grid**. Open: locate the array/pointer that holds them (the sampler that
 fills one per lat/lon), and whether the preset-side 0x200-strided fields are the
 gridded source.
 
+## WeatherGrid cell (the real spatial grid) — confirmed live 2026-12-06
+
+The ambient struct above is the per-aircraft debug/observation struct. The
+**spatial grid** the engine samples is a separate array, located live by the
+probe and captured with `wx-loader read`:
+
+- **Array:** 16385 cells of **256 bytes** (`stride 0x100`), i.e. a **128×128**
+  grid + 1 header cell (cell[0], junk values). Found at a `0x297…` heap region.
+- Cells carry **weather only, no lat/lon** — position is implicit in the grid
+  index (matches the sampler, which turns lat/lon into integer tile indices).
+  Mapping cell index ↔ geographic position is the next RE target (grid origin +
+  spacing live in the sampler's scale constants).
+
+Cell layout (all f32, offsets from cell base), confirmed against a storm-preset
+flight at FL300 near KPWM (surface ~15 °C/1013 hPa, cruise ~−44 °C/295 hPa, wind
+30 kt/270°, vis 130 km):
+
+| Offset | Field |
+|--------|-------|
+| +0x000 | MSL pressure (Pa) |
+| +0x004 | Surface temperature (K) |
+| +0x00c | Ground/station pressure (Pa) |
+| +0x010 | MSL temperature (K) |
+| +0x014 | Wind speed (m/s) |
+| +0x050..+0x07c | 12 × cloud coverage/density per layer (0..1) |
+| +0x088..+0x0bc | 14 × vertical level altitude (m), monotonic increasing |
+| +0x0cc | Pressure at sampled level (Pa) |
+| +0x0d0 | Temperature at sampled level (K) |
+| +0x0d8 | Air density (kg/m³) |
+| +0x0dc | Wind speed (m/s) |
+| +0x0e4 | Dewpoint (K) |
+| +0x0e8 | Visibility (m) |
+| +0x0fc | Wind direction (rad) |
+
+The signature used to locate a cell: MSL pressure in [85k,110k] Pa, surface and
+MSL temperature in [180,340] K, wind in [0,150] m/s, visibility in [0,300k] m,
+and the +0x88 altitude ladder strictly increasing. An array of these at stride
+0x100 is the grid.
+
 ## Weather preset schema (reflection / DataDictionary)
 
 MSFS registers types in a reflection system ("DataDictionary"); RTTI is stripped

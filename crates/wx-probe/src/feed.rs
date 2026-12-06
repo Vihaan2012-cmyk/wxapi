@@ -1,22 +1,22 @@
-//! Localhost JSON feed: serves the weather the static-offset reader finds, and
-//! keeps re-reading the aircraft struct so clients see live values. No async
-//! runtime, no deps — a tiny blocking HTTP server on 127.0.0.1.
+//! Localhost JSON feed over the engine WeatherGrid the static reader locates.
+//! No async runtime, no deps — a tiny blocking HTTP server on 127.0.0.1 that
+//! reads cells live on request. Grid cells carry no lat/lon (position is the
+//! grid index); mapping index->lat/lon is a pending RE step.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::weather;
+use crate::weather::{self, CELL};
 
-pub const PORT: u16 = 8787;
+pub const PORTS: &[u16] = &[8799, 8800, 8801, 8787];
 
 #[derive(Default, Clone)]
 pub struct Snapshot {
     pub updated_unix: u64,
-    pub aircraft_base: Option<usize>,
-    pub fields: Vec<(&'static str, f64)>,
-    pub arrays: Vec<(usize, usize, usize)>,
+    pub grid_base: Option<usize>,
+    pub grid_count: usize,
 }
 
 pub type Shared = Arc<Mutex<Snapshot>>;
@@ -25,118 +25,141 @@ pub fn shared() -> Shared {
     Arc::new(Mutex::new(Snapshot::default()))
 }
 
-pub fn serve(state: Shared, port: u16) {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
-        Err(_) => return,
+fn lock(state: &Shared) -> std::sync::MutexGuard<'_, Snapshot> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Bind the first free port, spawn the accept loop, and return the bound port
+/// (0 if none were free).
+pub fn serve(state: Shared) -> u16 {
+    let mut bound = None;
+    for &p in PORTS {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", p)) {
+            bound = Some((l, p));
+            break;
+        }
+    }
+    let Some((listener, port)) = bound else {
+        return 0;
     };
-    for stream in listener.incoming() {
-        let Ok(mut s) = stream else { continue };
-        let mut buf = [0u8; 1024];
-        let n = s.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let path = req.split_whitespace().nth(1).unwrap_or("/");
-        let body = {
-            let snap = state.lock().unwrap_or_else(|e| e.into_inner());
-            render(path, &snap)
-        };
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = s.write_all(resp.as_bytes());
-    }
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let target = req.split_whitespace().nth(1).unwrap_or("/");
+            let body = handle(target, &state);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    port
 }
 
-/// Continuously re-read the aircraft struct and publish it. If the base stops
-/// validating (heap moved), re-locate by the last known position.
-pub fn refresh(state: &Shared, mut base: Option<usize>, mut tlat: f64, mut tlon: f64) {
+/// Re-validate the grid base; re-locate if the heap moved.
+pub fn refresh(state: &Shared) {
     loop {
-        std::thread::sleep(Duration::from_millis(1000));
-        if base.map(|b| !weather::is_struct(b)).unwrap_or(true) {
+        std::thread::sleep(Duration::from_millis(2000));
+        let base = lock(state).grid_base;
+        let ok = base.map(|b| weather::is_cell(b + CELL)).unwrap_or(false);
+        if !ok {
             let regions = crate::scan::committed_regions();
-            base = relocate(&weather::find(&regions), tlat, tlon);
+            let cells = weather::find_cells(&regions);
+            if let Some(g) = weather::detect_grids(&cells).into_iter().next() {
+                let mut s = lock(state);
+                s.grid_base = Some(g.base);
+                s.grid_count = g.count;
+            }
         }
-        if let Some(b) = base {
-            let fields = weather::read_struct(b);
-            let ps: Vec<f64> = fields
-                .iter()
-                .filter(|(k, _)| k.starts_with("pos"))
-                .map(|&(_, v)| v)
-                .filter(|v| v.is_finite())
-                .collect();
-            tlat = nearest(&ps, tlat).unwrap_or(tlat);
-            tlon = nearest(&ps, tlon).unwrap_or(tlon);
-            let mut snap = state.lock().unwrap_or_else(|e| e.into_inner());
-            snap.aircraft_base = Some(b);
-            snap.fields = fields;
-            snap.updated_unix = now();
+        lock(state).updated_unix = now();
+    }
+}
+
+fn handle(target: &str, state: &Shared) -> String {
+    let mut parts = target.splitn(2, '?');
+    let path = parts.next().unwrap_or("/");
+    let query = parts.next().unwrap_or("");
+    match path {
+        "/health" => {
+            let s = lock(state);
+            format!(
+                "{{\"ok\":true,\"updated_unix\":{},\"grid_located\":{},\"grid_count\":{},\"cell_bytes\":{}}}",
+                s.updated_unix,
+                s.grid_base.is_some(),
+                s.grid_count,
+                CELL
+            )
         }
+        "/grid" => {
+            let s = lock(state);
+            match s.grid_base {
+                Some(b) => format!(
+                    "{{\"base\":\"0x{b:x}\",\"stride\":{CELL},\"count\":{},\"note\":\"cell index is implicit grid position; index<->lat/lon mapping pending RE\"}}",
+                    s.grid_count
+                ),
+                None => "{\"base\":null,\"count\":0}".into(),
+            }
+        }
+        "/" | "/cell" | "/weather" => cell_json(state, query),
+        _ => "{\"error\":\"try /grid /cell?i=N /health\"}".into(),
     }
 }
 
-fn relocate(bases: &[usize], tlat: f64, tlon: f64) -> Option<usize> {
-    bases.iter().copied().find(|&b| {
-        let p: Vec<f64> = [0xa70usize, 0xa78, 0xa80]
-            .iter()
-            .map(|&o| crate::scan::read_value(b + o, true).unwrap_or(f64::NAN))
-            .collect();
-        p.iter().any(|v| (v - tlat).abs() < 0.5) && p.iter().any(|v| (v - tlon).abs() < 0.5)
-    })
-}
-
-fn nearest(vals: &[f64], to: f64) -> Option<f64> {
-    vals.iter()
-        .copied()
-        .filter(|v| (v - to).abs() < 1.0)
-        .min_by(|a, b| (a - to).abs().total_cmp(&(b - to).abs()))
-}
-
-fn render(path: &str, snap: &Snapshot) -> String {
-    match path.split('?').next().unwrap_or("/") {
-        "/" | "/weather" => weather_json(snap),
-        "/grid" => grid_json(snap),
-        "/health" => format!(
-            "{{\"ok\":true,\"updated_unix\":{},\"located\":{}}}",
-            snap.updated_unix,
-            snap.aircraft_base.is_some()
-        ),
-        _ => "{\"error\":\"unknown path; try /weather /grid /health\"}".to_string(),
+fn cell_json(state: &Shared, query: &str) -> String {
+    let i = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("i="))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1);
+    let (base, count) = {
+        let s = lock(state);
+        (s.grid_base, s.grid_count)
+    };
+    let Some(gb) = base else {
+        return "{\"error\":\"grid not located yet\"}".into();
+    };
+    if i >= count {
+        return format!("{{\"error\":\"index {i} out of range (count {count})\"}}");
     }
-}
-
-fn weather_json(snap: &Snapshot) -> String {
-    let mut s = String::from("{");
-    s.push_str(&format!("\"updated_unix\":{},", snap.updated_unix));
-    match snap.aircraft_base {
-        Some(b) => s.push_str(&format!("\"base\":\"0x{b:x}\",")),
-        None => s.push_str("\"base\":null,"),
-    }
-    s.push_str("\"fields\":{");
-    for (i, (k, v)) in snap.fields.iter().enumerate() {
-        if i > 0 {
+    let cb = gb + i * CELL;
+    let mut s = format!("{{\"index\":{i},\"addr\":\"0x{cb:x}\",\"fields\":{{");
+    for (n, (k, v)) in weather::read_cell(cb).iter().enumerate() {
+        if n > 0 {
             s.push(',');
         }
-        let val = if v.is_finite() { format!("{v}") } else { "null".into() };
-        s.push_str(&format!("\"{k}\":{val}"));
+        s.push_str(&format!("\"{k}\":{}", num(*v)));
     }
-    s.push_str("}}");
+    s.push_str("},\"levels_m\":");
+    s.push_str(&arr(&weather::levels(cb)));
+    s.push_str(",\"cloud_cover\":");
+    s.push_str(&arr(&weather::clouds(cb)));
+    s.push('}');
     s
 }
 
-fn grid_json(snap: &Snapshot) -> String {
-    let mut s = String::from("{\"arrays\":[");
-    for (i, (base, stride, count)) in snap.arrays.iter().enumerate() {
+fn arr(vals: &[f64]) -> String {
+    let mut s = String::from("[");
+    for (i, v) in vals.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format!(
-            "{{\"base\":\"0x{base:x}\",\"stride\":{stride},\"count\":{count}}}"
-        ));
+        s.push_str(&num(*v));
     }
-    s.push_str("]}");
+    s.push(']');
     s
+}
+
+fn num(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v}")
+    } else {
+        "null".into()
+    }
 }
 
 fn now() -> u64 {

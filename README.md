@@ -4,15 +4,17 @@ Read the core weather state of Microsoft Flight Simulator 2020 and 2024, not jus
 
 Define a 4D grid (x, y, z, time) in any coordinate system or projection and receive every weather variable at every point, live or from history, over localhost.
 
-> **Status:** static reverse engineering complete; live read path built, pending one verification flight. See the [design spec](docs/superpowers/specs/2026-12-04-wxapi-design.md) and the [recovered struct map](docs/re/weather-struct.md).
+> **Status:** read path verified live. The probe locates the engine's internal 128×128 WeatherGrid and serves every cell's weather over localhost. See the [design spec](docs/superpowers/specs/2026-12-04-wxapi-design.md) and the [recovered struct map](docs/re/weather-struct.md).
 
 ## Feed
 
-The injected probe serves JSON on `http://127.0.0.1:8787` once a flight is active:
+The injected probe serves JSON on `http://127.0.0.1:8799` once a flight is active:
 
-- `GET /weather` — the aircraft's ambient weather struct, every field by name (pressure, temperature, humidity, density, dewpoint, visibility, wind, precip, snow, position), refreshed each second.
-- `GET /grid` — detected weather-struct arrays (base, stride, count): the spatial grid.
-- `GET /health` — whether the struct has been located and when it last updated.
+- `GET /grid` — the located WeatherGrid: base, cell stride (256 B), and cell count (16384 = 128×128 + header).
+- `GET /cell?i=N` — cell N decoded: MSL/ground pressure (Pa), surface/MSL/level temperature (K), wind speed (m/s) and direction (rad), air density (kg/m³), dewpoint (K), visibility (m), the 14 vertical level altitudes (m), and 12 per-layer cloud-cover values.
+- `GET /health` — whether the grid has been located, its cell count, and when it last updated.
+
+Cells carry weather only; their geographic position is the implicit grid index. Mapping cell index ↔ lat/lon is the next step.
 
 ## Planned
 

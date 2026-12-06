@@ -4,6 +4,7 @@ mod dump;
 mod exexml;
 mod inject;
 mod proc;
+mod read;
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +19,8 @@ fn main() {
         Some("status") => cmd_status(),
         Some("list") => cmd_list(),
         Some("inject") => cmd_inject(&args[1..]),
-        Some("map") => cmd_map(),
+        Some("map") => cmd_map(&args[1..]),
+        Some("read") => cmd_read(&args[1..]),
         Some("dump") => cmd_dump(&args[1..]),
         Some(other) => {
             eprintln!("unknown command: {other}");
@@ -39,6 +41,7 @@ fn print_usage() {
          inject --pid N       inject the stub into PID N\n\
          inject --name X.exe  inject the stub into every process named X.exe\n\
          map                  inject the discovery probe into the running sim\n\
+         read --addr H --len N [--out P]  copy a memory span from the running sim\n\
          dump [--out PATH]    dump the running sim's decrypted exe for static RE"
     );
 }
@@ -68,12 +71,65 @@ fn cmd_dump(args: &[String]) {
     }
 }
 
-fn cmd_map() {
+fn cmd_read(args: &[String]) {
     let Some((pid, name)) = find_sim() else {
         eprintln!("no sim process running");
         std::process::exit(1);
     };
-    match inject::inject(pid, &probe_path()) {
+    let mut addr: Option<usize> = None;
+    let mut len: Option<usize> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--addr" => {
+                addr = it.next().and_then(|s| parse_usize(s));
+            }
+            "--len" => {
+                len = it.next().and_then(|s| parse_usize(s));
+            }
+            "--out" => {
+                out = it.next().map(PathBuf::from);
+            }
+            _ => {}
+        }
+    }
+    let (Some(addr), Some(len)) = (addr, len) else {
+        eprintln!("read needs --addr H --len N");
+        print_usage();
+        std::process::exit(2);
+    };
+    let out = out.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join("dumps")
+            .join(format!("{name}_0x{addr:x}_{len}.bin"))
+    });
+    match read::read_to_file(pid, addr, len, &out) {
+        Ok(msg) => println!("{msg}"),
+        Err(e) => {
+            eprintln!("read failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn parse_usize(s: &str) -> Option<usize> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        usize::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<usize>().ok()
+    }
+}
+
+fn cmd_map(args: &[String]) {
+    let Some((pid, name)) = find_sim() else {
+        eprintln!("no sim process running");
+        std::process::exit(1);
+    };
+    let dll = args.first().map(PathBuf::from).unwrap_or_else(probe_path);
+    match inject::inject(pid, &dll) {
         Ok(code) => println!("probe injected into {name} ({pid}); module=0x{code:x}"),
         Err(e) => {
             eprintln!("probe injection failed: {e}");

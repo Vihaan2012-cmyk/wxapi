@@ -1,5 +1,7 @@
 # Rust
 /target/
+/target2/
+target*/
 **/*.rs.bk
 
 # Never commit sim binaries, memory dumps or RE databases (EULA / copyright)
