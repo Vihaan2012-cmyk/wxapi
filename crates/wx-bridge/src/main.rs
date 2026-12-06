@@ -3,9 +3,12 @@
 
 #![cfg(windows)]
 
+mod dbg;
+mod feed;
 mod grid;
 mod mem;
 mod proc;
+mod simconnect;
 
 use mem::Proc;
 
@@ -16,13 +19,21 @@ fn main() {
         Some("grid") => cmd_grid(),
         Some("cell") => cmd_cell(&args[1..]),
         Some("read") => cmd_read(&args[1..]),
+        Some("set") => cmd_set(&args[1..]),
+        Some("serve") => cmd_serve(),
+        Some("truth") => cmd_truth(),
+        Some("watch") => cmd_watch(),
         _ => {
             eprintln!(
                 "wx-bridge (external, no injection)\n\
-                 attach                 find the sim and report pid + module base\n\
-                 grid                   locate the WeatherGrid and show cell[1]\n\
-                 cell --i N             decode grid cell N\n\
-                 read --rva H --len N   read a span of the sim module"
+                 attach                       find the sim, report pid + module base\n\
+                 grid                         locate the WeatherGrid, show cell[1]\n\
+                 cell --i N                   decode grid cell N\n\
+                 read --rva H --len N         read a span of the sim module\n\
+                 set --i N --field F --value V  write-back: set a cell field (f32)\n\
+                 serve                        host the localhost JSON feed\n\
+                 truth                        one SimConnect ambient snapshot\n\
+                 watch                        catch the per-frame grid writer (debug API)"
             );
         }
     }
@@ -124,6 +135,121 @@ fn cmd_read(args: &[String]) {
     match std::fs::write(&out, &bytes) {
         Ok(()) => println!("read {} bytes from 0x{abs:x} -> {}", bytes.len(), out.display()),
         Err(e) => eprintln!("write failed: {e}"),
+    }
+}
+
+fn locate_grid(p: &Proc) -> Option<grid::Grid> {
+    let regions = p.committed_regions();
+    let cells = grid::find_cells(p, &regions);
+    grid::detect_grids(&cells).into_iter().next()
+}
+
+fn cmd_set(args: &[String]) {
+    let i = flag(args, "--i").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+    let field = flag(args, "--field");
+    let value = flag(args, "--value").and_then(|s| s.parse::<f32>().ok());
+    let (Some(field), Some(value)) = (field, value) else {
+        eprintln!("set needs --i N --field NAME --value V");
+        return;
+    };
+    let Some(&(off, _)) = grid::FIELDS.iter().find(|(_, n)| *n == field) else {
+        eprintln!("unknown field '{field}'. known: {}", grid::FIELDS.iter().map(|(_, n)| *n).collect::<Vec<_>>().join(", "));
+        return;
+    };
+    let Some((p, _pid, _name, _base)) = sim_proc() else {
+        eprintln!("no sim process running");
+        return;
+    };
+    let Some(g) = locate_grid(&p) else {
+        eprintln!("grid not located");
+        return;
+    };
+    if i >= g.count {
+        eprintln!("index {i} out of range (count {})", g.count);
+        return;
+    }
+    let addr = g.base + i * grid::CELL + off;
+    let before = p.read_f32(addr).unwrap_or(f32::NAN);
+    match p.write(addr, &value.to_le_bytes()) {
+        Ok(()) => {
+            let after = p.read_f32(addr).unwrap_or(f32::NAN);
+            println!("cell[{i}].{field} @0x{addr:x}: {before} -> {after} (wrote {value})");
+            println!("note: the engine may overwrite this on its next update; a persistent write needs an update hook.");
+        }
+        Err(e) => eprintln!("write failed: {e}"),
+    }
+}
+
+fn cmd_serve() {
+    let Some((p, pid, name, _base)) = sim_proc() else {
+        eprintln!("no sim process running");
+        return;
+    };
+    println!("scanning {name} ({pid}) for the WeatherGrid...");
+    let Some(g) = locate_grid(&p) else {
+        eprintln!("grid not located (are you in a flight with weather?)");
+        return;
+    };
+    println!("grid @0x{:x} count={}", g.base, g.count);
+    feed::serve(p, g.base, g.count);
+}
+
+fn cmd_truth() {
+    let mut sim = match simconnect::Sim::connect(20) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SimConnect: {e}");
+            return;
+        }
+    };
+    match sim.snapshot(8000) {
+        Ok(v) => {
+            let names = ["wind_x_ms", "wind_y_ms", "wind_z_ms", "wind_kt", "wind_dir_deg", "temp_c", "pres_hpa", "density", "vis_m", "slp_hpa", "alt_m", "lat", "lon"];
+            println!("SimConnect ambient at aircraft:");
+            for (n, v) in names.iter().zip(v.iter()) {
+                println!("    {n:<14} = {v:.4}");
+            }
+        }
+        Err(e) => eprintln!("snapshot: {e}"),
+    }
+}
+
+fn cmd_watch() {
+    let Some((p, pid, _name, base)) = sim_proc() else {
+        eprintln!("no sim process running");
+        return;
+    };
+    let Some(g) = locate_grid(&p) else {
+        eprintln!("grid not located");
+        return;
+    };
+    let watch = [
+        g.base + grid::CELL + 0x04,
+        g.base + 4000 * grid::CELL + 0x04,
+        g.base + 9000 * grid::CELL + 0x04,
+        g.base + g.count.saturating_sub(8) * grid::CELL + 0x04,
+    ];
+    println!("grid @0x{:x}; attaching debugger, watching cell writes (20s)...", g.base);
+    match dbg::watch_writes(pid, watch, 20000) {
+        Ok(Some(hit)) => {
+            let names = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+            println!("HIT on tid {} rip=0x{:x} (rva 0x{:x}) dr6=0x{:x}", hit.tid, hit.rip, hit.rip.wrapping_sub(base as u64), hit.dr6);
+            for (n, v) in names.iter().zip(hit.regs.iter()) {
+                let into = if (*v as usize) >= g.base.saturating_sub(0x4000) && (*v as usize) <= g.base + g.count * grid::CELL {
+                    format!("  <= into grid (+0x{:x})", (*v as usize).wrapping_sub(g.base))
+                } else {
+                    String::new()
+                };
+                println!("    {n}=0x{v:x}{into}");
+            }
+            // Dump the writer code and the stack for the caller chain.
+            let _ = std::fs::create_dir_all("dumps");
+            let _ = std::fs::write("dumps/bridge_writer.bin", p.read(hit.rip.saturating_sub(0x60) as usize, 0x100));
+            let _ = std::fs::write("dumps/bridge_stack.bin", p.read(hit.regs[4] as usize, 0x200));
+            println!("wrote dumps/bridge_writer.bin and dumps/bridge_stack.bin");
+        }
+        Ok(None) => println!("no cell write caught in 20s (weather static? try while flying through changing weather)"),
+        Err(e) => eprintln!("watch failed: {e}"),
     }
 }
 
