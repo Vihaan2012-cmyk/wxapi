@@ -22,7 +22,7 @@ fn main() {
         Some("set") => cmd_set(&args[1..]),
         Some("serve") => cmd_serve(),
         Some("truth") => cmd_truth(),
-        Some("watch") => cmd_watch(),
+        Some("watch") => cmd_watch(&args[1..]),
         _ => {
             eprintln!(
                 "wx-bridge (external, no injection)\n\
@@ -214,7 +214,15 @@ fn cmd_truth() {
     }
 }
 
-fn cmd_watch() {
+fn cmd_watch(args: &[String]) {
+    // MSFS has anti-debug: attaching a debugger (DebugActiveProcess) makes the
+    // sim exit. This command is retained for other targets but gated off.
+    if !args.iter().any(|a| a == "--force-debugger") {
+        eprintln!("REFUSING: `watch` attaches a debugger, and MSFS anti-debug kills the sim.");
+        eprintln!("The writer chain is already captured; finish geolocation with safe `read` (RPM) instead.");
+        eprintln!("Pass --force-debugger only on a target without anti-debug.");
+        return;
+    }
     let Some((p, pid, _name, base)) = sim_proc() else {
         eprintln!("no sim process running");
         return;
