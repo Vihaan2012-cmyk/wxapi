@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 mod analyze;
+mod capture;
 mod feed;
 mod graph;
 mod modules;
@@ -247,46 +248,51 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
 
-    // Route 2: sample weather at points WE choose. Place the sample point at each
-    // coordinate and read the engine-interpolated ambient there; location is known
-    // by construction. Records the actual read-back position (honest geolocation).
-    if let Ok(o) = sim.snapshot(8000) {
-        let (lat0, lon0, alt0) = (o[11], o[12], o[10]);
-        log(&format!("route2 sample: origin lat={lat0:.4} lon={lon0:.4} alt_m={alt0:.0}"));
-        let mut csv = String::from(
-            "set_lat,set_lon,set_alt,lat,lon,alt_m,temp_c,pres_hpa,wind_kt,wind_dir,density,vis_m,slp_hpa\n",
-        );
-        let sample = |sim: &mut Sim, csv: &mut String, lat: f64, lon: f64, alt: f64| {
-            let _ = sim.set_position(lat, lon, alt);
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            let _ = sim.snapshot(6000); // settle
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            if let Ok(s) = sim.snapshot(6000) {
-                csv.push_str(&format!(
-                    "{lat:.4},{lon:.4},{alt:.0},{:.4},{:.4},{:.0},{:.2},{:.2},{:.2},{:.1},{:.4},{:.0},{:.2}\n",
-                    s[11], s[12], s[10], s[5], s[6], s[3], s[4], s[7], s[8], s[9]
-                ));
-                log(&format!(
-                    "  set({lat:.3},{lon:.3},{alt:.0}) -> temp={:.1}C pres={:.1}hPa vis={:.0}m",
-                    s[5], s[6], s[8]
-                ));
-            }
-        };
-
-        // Vertical profile at the origin: shows the lapse rate (altitude axis).
-        for &alt in &[600.0, 1500.0, 3000.0, 4500.0, 6000.0, 7500.0, 9000.0, 10500.0] {
-            sample(&mut sim, &mut csv, lat0, lon0, alt);
+    // Non-disruptive capture at the sampler: hardware breakpoints catch the
+    // game's own weather call to recover the manager instances and the grid
+    // interpolation method (behind CFG), for disasm and/or direct calls.
+    {
+        let base = modules::main_module_range().0;
+        log(&format!("capture: arming HW breakpoints at sampler (base=0x{base:x})"));
+        let cap = capture::run(base, 15000);
+        log(&format!(
+            "capture: hits={} weatherSystem=0x{:x} weatherObject=0x{:x} gridObject=0x{:x} method=0x{:x} call_rdx=0x{:x} call_r8=0x{:x}",
+            cap.hits, cap.weather_system, cap.weather_object, cap.grid_object, cap.method, cap.call_rdx, cap.call_r8
+        ));
+        if cap.method != 0 {
+            let rva = cap.method.wrapping_sub(base as u64);
+            log(&format!("capture: method rva=0x{rva:x}"));
+            let _ = fs::write(
+                report_dir().join(format!("method_{rva:x}.bin")),
+                scan::read_region(cap.method as usize, 0x1000),
+            );
         }
-        // Horizontal 3x3 at origin altitude (lat/lon axes).
-        for iy in -1..=1 {
-            for ix in -1..=1 {
-                sample(&mut sim, &mut csv, lat0 + iy as f64 * 0.3, lon0 + ix as f64 * 0.3, alt0);
+        if cap.grid_object != 0 {
+            let _ = fs::write(
+                report_dir().join("gridobject.bin"),
+                scan::read_region(cap.grid_object as usize, 0x400),
+            );
+            if let Some(vt) = scan::read_u64(cap.grid_object as usize) {
+                log(&format!("capture: gridObject vtable=0x{vt:x}"));
+                let _ = fs::write(
+                    report_dir().join("gridvtable.bin"),
+                    scan::read_region(vt as usize, 0x400),
+                );
             }
         }
-
-        let _ = fs::write(report_dir().join("sample_grid.csv"), &csv);
-        let _ = sim.set_position(lat0, lon0, alt0);
-        log("route2 sample complete -> sample_grid.csv");
+        if cap.weather_object != 0 {
+            let _ = fs::write(
+                report_dir().join("weatherobject.bin"),
+                scan::read_region(cap.weather_object as usize, 0x400),
+            );
+        }
+        if cap.call_rdx != 0 {
+            let _ = fs::write(
+                report_dir().join("call_input.bin"),
+                scan::read_region(cap.call_rdx as usize, 0x100),
+            );
+        }
+        log("capture complete");
     }
 
     // Live feed: serve the located WeatherGrid on localhost for as long as the
