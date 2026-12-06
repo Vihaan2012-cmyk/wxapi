@@ -17,7 +17,19 @@ const RECV_ID_EXCEPTION: u32 = 1;
 const RECV_ID_OPEN: u32 = 2;
 const RECV_ID_SIMOBJECT_DATA: u32 = 8;
 const DEFINE_ID: u32 = 1;
+const DEFINE_SET: u32 = 2;
 const REQUEST_ID: u32 = 1;
+
+const EVENT_FREEZE_LATLON: u32 = 10;
+const EVENT_FREEZE_ALT: u32 = 11;
+const EVENT_FREEZE_ATT: u32 = 12;
+
+/// Settable datums for teleporting the user aircraft.
+const SET_DATUMS: &[(&str, &str)] = &[
+    ("PLANE LATITUDE", "degrees"),
+    ("PLANE LONGITUDE", "degrees"),
+    ("PLANE ALTITUDE", "meters"),
+];
 
 /// The datums we request, in order. Names and units are standard MSFS SimVars.
 pub const DATUMS: &[(&str, &str)] = &[
@@ -51,6 +63,9 @@ struct Api {
     request:
         unsafe extern "system" fn(Handle, u32, u32, u32, i32, u32, u32, u32, u32) -> Hresult,
     next: unsafe extern "system" fn(Handle, *mut *mut Recv, *mut u32) -> Hresult,
+    set: unsafe extern "system" fn(Handle, u32, u32, u32, u32, u32, *const c_void) -> Hresult,
+    map_event: unsafe extern "system" fn(Handle, u32, *const u8) -> Hresult,
+    transmit: unsafe extern "system" fn(Handle, u32, u32, u32, u32, u32) -> Hresult,
 }
 
 pub struct Sim {
@@ -77,6 +92,8 @@ impl Sim {
             if hr >= 0 && !handle.is_null() {
                 let mut sim = Sim { api, handle };
                 sim.define()?;
+                sim.define_set();
+                sim.map_events();
                 return Ok(sim);
             }
             std::thread::sleep(std::time::Duration::from_millis(1000));
@@ -104,6 +121,76 @@ impl Sim {
             }
         }
         Ok(())
+    }
+
+    fn define_set(&mut self) {
+        for (name, unit) in SET_DATUMS {
+            let n = cstr(name);
+            let u = cstr(unit);
+            unsafe {
+                (self.api.add)(
+                    self.handle,
+                    DEFINE_SET,
+                    n.as_ptr(),
+                    u.as_ptr(),
+                    DATATYPE_FLOAT64,
+                    0.0,
+                    UNUSED,
+                );
+            }
+        }
+    }
+
+    fn map_events(&mut self) {
+        for (id, name) in [
+            (EVENT_FREEZE_LATLON, "FREEZE_LATITUDE_LONGITUDE_SET\0"),
+            (EVENT_FREEZE_ALT, "FREEZE_ALTITUDE_SET\0"),
+            (EVENT_FREEZE_ATT, "FREEZE_ATTITUDE_SET\0"),
+        ] {
+            unsafe {
+                (self.api.map_event)(self.handle, id, name.as_ptr());
+            }
+        }
+    }
+
+    /// Teleport the user aircraft to an exact lat/lon/alt.
+    pub fn set_position(&mut self, lat: f64, lon: f64, alt_m: f64) -> Result<(), String> {
+        let data = [lat, lon, alt_m];
+        let hr = unsafe {
+            (self.api.set)(
+                self.handle,
+                DEFINE_SET,
+                OBJECT_USER,
+                0,
+                0,
+                (std::mem::size_of::<f64>() * 3) as u32,
+                data.as_ptr() as *const c_void,
+            )
+        };
+        if hr < 0 {
+            return Err(format!("SetDataOnSimObject failed: 0x{hr:08x}"));
+        }
+        Ok(())
+    }
+
+    /// Freeze/unfreeze altitude and attitude only (NOT lat/lon, so a position
+    /// write still applies) to keep the aircraft from falling during a jump.
+    pub fn freeze_alt_att(&mut self, on: bool) {
+        let v = if on { 1 } else { 0 };
+        for id in [EVENT_FREEZE_ALT, EVENT_FREEZE_ATT] {
+            unsafe {
+                (self.api.transmit)(self.handle, OBJECT_USER, id, v, 0, 0);
+            }
+        }
+    }
+
+    /// Freeze/unfreeze lat/lon. Freeze only AFTER the position write (a frozen
+    /// lat/lon blocks further writes); pins the aircraft while the grid settles.
+    pub fn freeze_latlon(&mut self, on: bool) {
+        let v = if on { 1 } else { 0 };
+        unsafe {
+            (self.api.transmit)(self.handle, OBJECT_USER, EVENT_FREEZE_LATLON, v, 0, 0);
+        }
     }
 
     /// Request one snapshot and pump dispatch until it arrives.
@@ -168,12 +255,20 @@ fn load_api() -> Result<Api, String> {
         let add = get(b"SimConnect_AddToDataDefinition\0").ok_or("no AddToDataDefinition")?;
         let request = get(b"SimConnect_RequestDataOnSimObject\0").ok_or("no RequestData")?;
         let next = get(b"SimConnect_GetNextDispatch\0").ok_or("no GetNextDispatch")?;
+        let set = get(b"SimConnect_SetDataOnSimObject\0").ok_or("no SetDataOnSimObject")?;
+        let map_event =
+            get(b"SimConnect_MapClientEventToSimEvent\0").ok_or("no MapClientEventToSimEvent")?;
+        let transmit =
+            get(b"SimConnect_TransmitClientEvent\0").ok_or("no TransmitClientEvent")?;
         Ok(Api {
             open: std::mem::transmute(open),
             close: std::mem::transmute(close),
             add: std::mem::transmute(add),
             request: std::mem::transmute(request),
             next: std::mem::transmute(next),
+            set: std::mem::transmute(set),
+            map_event: std::mem::transmute(map_event),
+            transmit: std::mem::transmute(transmit),
         })
     }
 }

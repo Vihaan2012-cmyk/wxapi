@@ -247,28 +247,42 @@ fn run() {
         Err(e) => log(&format!("report write failed: {e}")),
     }
 
-    // Georef capture: several (aircraft position, full grid) samples across a
-    // ~6 min straight leg. Cross-correlating grids gives the cell shift; the
-    // SimConnect position delta gives degrees moved -> spacing + anchoring.
+    // Automated teleport georef: freeze, jump a known +dlat, read how far the
+    // grid shifts, restore. A clean known displacement with no async-fly noise.
     if let Some(g) = grids.first() {
         let gb = g.base;
         let bytes = (g.count * weather::CELL).min(8 << 20);
-        let waits = [0u64, 90, 90, 90, 90]; // samples at 0,1.5,3,4.5,6 min
-        for (k, wait) in waits.iter().enumerate() {
-            if *wait > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(*wait));
+        const DLAT: f64 = 0.5;
+        if let Ok(before) = sim.snapshot(8000) {
+            let (lat0, lon0, alt0) = (before[11], before[12], before[10]);
+            let _ = fs::write(report_dir().join("tele_before.bin"), scan::read_region(gb, bytes));
+            log(&format!("teleport: from lat={lat0:.6} lon={lon0:.6} alt_m={alt0:.1}, +{DLAT} lat"));
+            // Hold altitude/attitude (not lat/lon) so the plane doesn't fall,
+            // then write the new position and poll until the read-back confirms.
+            sim.freeze_alt_att(true);
+            for _ in 0..8 {
+                let _ = sim.set_position(lat0 + DLAT, lon0, alt0);
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                if let Ok(s) = sim.snapshot(6000) {
+                    if (s[11] - (lat0 + DLAT)).abs() < 0.05 {
+                        break;
+                    }
+                }
             }
-            if let Ok(t) = sim.snapshot(8000) {
-                log(&format!(
-                    "georef s{k}: lat={:.6} lon={:.6} alt_m={:.1} temp_c={:.2}",
-                    t[11], t[12], t[10], t[5]
-                ));
-            }
-            let p = report_dir().join(format!("georef_s{k}.bin"));
-            let _ = fs::write(&p, scan::read_region(gb, bytes));
-            log(&format!("georef s{k}: grid dumped from 0x{gb:x}"));
+            // Pin lat/lon and let the weather grid re-stream to the new location.
+            sim.freeze_latlon(true);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let arrived = sim.snapshot(6000).map(|s| s[11]).unwrap_or(lat0 + DLAT);
+            let _ = fs::write(report_dir().join("tele_after.bin"), scan::read_region(gb, bytes));
+            log(&format!("teleport: settled lat={arrived:.6} dlat={:.6}", arrived - lat0));
+            // Release and restore.
+            sim.freeze_latlon(false);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = sim.set_position(lat0, lon0, alt0);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            sim.freeze_alt_att(false);
+            log("teleport georef complete");
         }
-        log("georef capture complete");
     }
 
     // Live feed: serve the located WeatherGrid on localhost for as long as the
