@@ -79,6 +79,41 @@ MSL temperature in [180,340] K, wind in [0,150] m/s, visibility in [0,300k] m,
 and the +0x88 altitude ladder strictly increasing. An array of these at stride
 0x100 is the grid.
 
+## Cell → geographic index (sampler transform) — confirmed live 2026-12-06
+
+Disassembled the lat/lon path of RequestObservation (rva 0x144c148) live and read
+its scale constants from the running module:
+
+```
+packed_lat = round(lat * 7283052088.889) << 16     ; const @ rva 0x502f310
+packed_lon = round(lon * 781874935307.378) << 16    ; const @ rva 0x502f320
+packed_alt = round(alt * 19975.373) << 16           ; const @ rva 0x518d7b0
+```
+
+(`cvtsd2si` = round-to-nearest; `shl 0x10` = Q16 fixed point. A second path at
+0x144c252 uses π/180 const @ 0x4f7c670 + a shared factor @ 0x4fa99b0.)
+
+This proves the grid is addressed in a **global, world-anchored fixed-point
+coordinate** — not plane-relative. Confirmed empirically: consecutive array
+cells are geographically smooth (ground pressure differs ~97 Pa, terrain ~8 m
+between neighbours) and the 128-wide window recenters on the aircraft in
+**discrete jumps** (a 6-min straight leg at M0.9 showed a shift in one 90 s
+interval and none in others).
+
+**Open (route-2 wall):** turning a cell's array index into lat/lon needs the
+grid object's window origin + tile size (the `>>shift`/mask applied to the packed
+global coord), which is inside the grid's virtual interpolation method. Scale
+constants alone don't give degrees-per-cell. Close it by disassembling that
+method, or empirically by teleporting a known distance and reading the index jump.
+
+## Cloud profile in the cell
+
+The `+0x50..+0x7c` block is a **12-element vertical cloud-coverage profile**
+(f32, 0..1), one value per altitude layer aligned with the +0x88 level ladder:
+slot 0 = surface (0, no ground cloud), slots 1..11 aloft. Under a globally
+uniform preset (storm) every cell reads ~0.58 (overcast/broken). Per-cell density
+and scattering are not in the cell — those are preset-global (CloudLayerData).
+
 ## Weather preset schema (reflection / DataDictionary)
 
 MSFS registers types in a reflection system ("DataDictionary"); RTTI is stripped
